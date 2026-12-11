@@ -2,6 +2,8 @@
 
 个人自用的 Android 开屏广告自动跳过应用，基于 **Kotlin + Jetpack Compose + Material 3 + DataStore** 构建，完全离线运行，不申请网络权限。
 
+> 📦 **直接下载安装包**：前往 [Releases 页面](https://github.com/GUKOORI/NekoSkip/releases) 点击最新版本的 `NekoSkip-*.apk` 即可直接下载安装（无需解压）。
+
 ## 核心特性（Phase 1）
 
 1. **工程配置**：`minSdk = 26`，`targetSdk = 34`，`compileSdk = 34`，采用 Gradle Version Catalog (`gradle/libs.versions.toml`) 与 Jetpack DataStore 持久化。
