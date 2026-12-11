@@ -1,0 +1,92 @@
+{
+  "version": 1,
+  "updatedAt": "2026-12-11",
+  "rules": [
+    {
+      "id": "bili_splash",
+      "name": "哔哩哔哩开屏跳过（示例）",
+      "packageName": "tv.danmaku.bili",
+      "viewIds": [
+        "tv.danmaku.bili:id/count_down",
+        "tv.danmaku.bili:id/skip_tv"
+      ],
+      "texts": [
+        "跳过"
+      ],
+      "relativePoint": null,
+      "delayMs": 0,
+      "enabled": true
+    },
+    {
+      "id": "weibo_splash",
+      "name": "微博开屏跳过（示例）",
+      "packageName": "com.sina.weibo",
+      "viewIds": [
+        "com.sina.weibo:id/iv_ad_skip",
+        "com.sina.weibo:id/skip_btn"
+      ],
+      "texts": [
+        "跳过"
+      ],
+      "relativePoint": null,
+      "delayMs": 0,
+      "enabled": true
+    },
+    {
+      "id": "netease_music_splash",
+      "name": "网易云音乐开屏跳过（示例）",
+      "packageName": "com.netease.cloudmusic",
+      "viewIds": [
+        "com.netease.cloudmusic:id/skipBtn"
+      ],
+      "texts": [
+        "跳过"
+      ],
+      "relativePoint": null,
+      "delayMs": 0,
+      "enabled": true
+    },
+    {
+      "id": "zhihu_splash",
+      "name": "知乎开屏跳过（示例）",
+      "packageName": "com.zhihu.android",
+      "viewIds": [
+        "com.zhihu.android:id/btn_skip"
+      ],
+      "texts": [
+        "跳过"
+      ],
+      "relativePoint": null,
+      "delayMs": 0,
+      "enabled": true
+    },
+    {
+      "id": "meituan_splash",
+      "name": "美团开屏跳过（示例）",
+      "packageName": "com.sankuai.meituan",
+      "viewIds": [
+        "com.sankuai.meituan:id/close",
+        "com.sankuai.meituan:id/skip_btn"
+      ],
+      "texts": [
+        "跳过"
+      ],
+      "relativePoint": null,
+      "delayMs": 0,
+      "enabled": true
+    },
+    {
+      "id": "demo_coord_fallback",
+      "name": "无节点广告坐标兜底（示例-默认关闭）",
+      "packageName": "com.example.canvas.splash",
+      "viewIds": [],
+      "texts": [],
+      "relativePoint": {
+        "xRatio": 0.88,
+        "yRatio": 0.08
+      },
+      "delayMs": 300,
+      "enabled": false
+    }
+  ]
+}

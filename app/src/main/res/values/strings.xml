@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">喵跳跳</string>
+    <string name="accessibility_service_label">喵跳跳 · 开屏广告自动跳过</string>
+    <string name="accessibility_service_description">仅在切换进入新应用后的 4.5 秒时间窗内检测开屏跳过按钮并执行点击，超时自动休眠以省电和防止误触。本应用完全离线运行，不收集或上传任何隐私数据。</string>
+</resources>

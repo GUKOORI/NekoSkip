@@ -1,0 +1,592 @@
+package com.koori.skipad.ui.screens
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Code
+import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.RestartAlt
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.ElevatedCard
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRow
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.koori.skipad.data.model.ExactSkipRule
+import com.koori.skipad.data.model.InstalledAppInfo
+import com.koori.skipad.data.model.RulesConfig
+import com.koori.skipad.ui.MainUiState
+
+@Composable
+fun RulesWhitelistScreen(
+    state: MainUiState,
+    onToggleGenericKeyword: (Boolean) -> Unit,
+    onToggleRuleEnabled: (String, Boolean) -> Unit,
+    onSaveCustomRulesJson: (String, (Result<RulesConfig>) -> Unit) -> Unit,
+    onResetRulesToDefault: () -> Unit,
+    onAddWhitelist: (String, String?) -> Unit,
+    onRemoveWhitelist: (String) -> Unit,
+    onRefreshInstalledApps: () -> Unit
+) {
+    var selectedTab by rememberSaveable { mutableIntStateOf(0) }
+    var showJsonDialog by remember { mutableStateOf(false) }
+    var showAppPickerDialog by remember { mutableStateOf(false) }
+    var showManualPkgDialog by remember { mutableStateOf(false) }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        TabRow(selectedTabIndex = selectedTab) {
+            Tab(
+                selected = selectedTab == 0,
+                onClick = { selectedTab = 0 },
+                text = { Text("跳过规则 (${state.rulesConfig.rules.size})") }
+            )
+            Tab(
+                selected = selectedTab == 1,
+                onClick = { selectedTab = 1 },
+                text = { Text("应用白名单 (${state.settings.whitelistPackages.size})") }
+            )
+        }
+
+        if (selectedTab == 0) {
+            RulesTabContent(
+                state = state,
+                onToggleGenericKeyword = onToggleGenericKeyword,
+                onToggleRuleEnabled = onToggleRuleEnabled,
+                onOpenJsonEditor = { showJsonDialog = true },
+                onResetRulesToDefault = onResetRulesToDefault
+            )
+        } else {
+            WhitelistTabContent(
+                whitelistPackages = state.settings.whitelistPackages,
+                installedApps = state.installedApps,
+                onRemoveWhitelist = onRemoveWhitelist,
+                onOpenAppPicker = {
+                    onRefreshInstalledApps()
+                    showAppPickerDialog = true
+                },
+                onOpenManualDialog = { showManualPkgDialog = true }
+            )
+        }
+    }
+
+    if (showJsonDialog) {
+        JsonRulesDialog(
+            initialJson = state.rulesRawJson,
+            onDismiss = { showJsonDialog = false },
+            onSave = { edited, onError ->
+                onSaveCustomRulesJson(edited) { result ->
+                    if (result.isSuccess) {
+                        showJsonDialog = false
+                    } else {
+                        onError(result.exceptionOrNull()?.message ?: "JSON 格式解析失败")
+                    }
+                }
+            },
+            onResetDefault = {
+                onResetRulesToDefault()
+                showJsonDialog = false
+            }
+        )
+    }
+
+    if (showAppPickerDialog) {
+        AppPickerDialog(
+            apps = state.installedApps,
+            isLoading = state.isLoadingApps,
+            whitelistPackages = state.settings.whitelistPackages,
+            onToggleApp = { app, checked ->
+                if (checked) {
+                    onAddWhitelist(app.packageName, app.appName)
+                } else {
+                    onRemoveWhitelist(app.packageName)
+                }
+            },
+            onDismiss = { showAppPickerDialog = false }
+        )
+    }
+
+    if (showManualPkgDialog) {
+        ManualPackageDialog(
+            onDismiss = { showManualPkgDialog = false },
+            onConfirm = { pkg ->
+                onAddWhitelist(pkg, null)
+                showManualPkgDialog = false
+            }
+        )
+    }
+}
+
+@Composable
+private fun RulesTabContent(
+    state: MainUiState,
+    onToggleGenericKeyword: (Boolean) -> Unit,
+    onToggleRuleEnabled: (String, Boolean) -> Unit,
+    onOpenJsonEditor: () -> Unit,
+    onResetRulesToDefault: () -> Unit
+) {
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item {
+            ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "通用关键词正则匹配",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = "精准规则未命中时，自动匹配「跳过 / 跳过广告 / Skip」等按钮；强制校验文本 ≤ 12 字且控件宽高 ≤ 屏幕 1/3。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Switch(
+                        checked = state.settings.genericKeywordEnabled,
+                        onCheckedChange = onToggleGenericKeyword
+                    )
+                }
+            }
+        }
+
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                FilledTonalButton(
+                    onClick = onOpenJsonEditor,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Code,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("查看 / 编辑 JSON")
+                }
+                OutlinedButton(onClick = onResetRulesToDefault) {
+                    Icon(
+                        imageVector = Icons.Rounded.RestartAlt,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("重置示例")
+                }
+            }
+        }
+
+        item {
+            Text(
+                text = "内置示例精准规则（按包名优先匹配）",
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.primary
+            )
+        }
+
+        items(state.rulesConfig.rules, key = { it.id }) { rule ->
+            ExactRuleCard(
+                rule = rule,
+                onToggleEnabled = { enabled -> onToggleRuleEnabled(rule.id, enabled) }
+            )
+        }
+    }
+}
+
+@Composable
+private fun ExactRuleCard(
+    rule: ExactSkipRule,
+    onToggleEnabled: (Boolean) -> Unit
+) {
+    ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(14.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = rule.name,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = rule.packageName,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Switch(
+                    checked = rule.enabled,
+                    onCheckedChange = onToggleEnabled
+                )
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            if (rule.viewIds.isNotEmpty()) {
+                Text(
+                    text = "viewId: ${rule.viewIds.joinToString(", ")}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            if (rule.texts.isNotEmpty()) {
+                Text(
+                    text = "text: ${rule.texts.joinToString(", ")}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            rule.relativePoint?.let { pt ->
+                Text(
+                    text = "相对坐标: (${pt.xRatio}, ${pt.yRatio}) · 延迟 ${rule.delayMs}ms",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.tertiary
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun WhitelistTabContent(
+    whitelistPackages: Set<String>,
+    installedApps: List<InstalledAppInfo>,
+    onRemoveWhitelist: (String) -> Unit,
+    onOpenAppPicker: () -> Unit,
+    onOpenManualDialog: () -> Unit
+) {
+    val appNameMap = remember(installedApps) {
+        installedApps.associate { it.packageName to it.appName }
+    }
+    val sortedWhitelist = remember(whitelistPackages) {
+        whitelistPackages.sorted()
+    }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+                )
+            ) {
+                Column(modifier = Modifier.padding(14.dp)) {
+                    Text(
+                        text = "白名单中的应用不会开启检测窗口，也不会执行任何跳过点击。系统桌面、SystemUI、输入法及本应用已自动豁免。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Button(onClick = onOpenAppPicker) {
+                            Icon(
+                                imageVector = Icons.Rounded.Add,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("选择应用加入")
+                        }
+                        OutlinedButton(onClick = onOpenManualDialog) {
+                            Text("手动输包名")
+                        }
+                    }
+                }
+            }
+        }
+
+        if (sortedWhitelist.isEmpty()) {
+            item {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 36.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Text(
+                        text = "暂无自定义白名单应用",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "若某应用发生误触，可在此处或在「日志」页一键加白",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        } else {
+            items(sortedWhitelist, key = { it }) { pkg ->
+                ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = appNameMap[pkg] ?: pkg,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Medium
+                            )
+                            Text(
+                                text = pkg,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        IconButton(onClick = { onRemoveWhitelist(pkg) }) {
+                            Icon(
+                                imageVector = Icons.Rounded.Delete,
+                                contentDescription = "移除白名单",
+                                tint = MaterialTheme.colorScheme.error
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun JsonRulesDialog(
+    initialJson: String,
+    onDismiss: () -> Unit,
+    onSave: (String, (String) -> Unit) -> Unit,
+    onResetDefault: () -> Unit
+) {
+    var text by remember(initialJson) { mutableStateOf(initialJson) }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("精准规则 JSON") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "支持按 packageName、viewIds、texts、relativePoint(xRatio/yRatio) 配置规则：",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedTextField(
+                    value = text,
+                    onValueChange = {
+                        text = it
+                        errorMsg = null
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 240.dp, max = 360.dp),
+                    textStyle = TextStyle(
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 12.sp
+                    ),
+                    isError = errorMsg != null
+                )
+                errorMsg?.let { err ->
+                    Text(
+                        text = err,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(onClick = { onSave(text) { err -> errorMsg = err } }) {
+                Text("校验并保存")
+            }
+        },
+        dismissButton = {
+            Row {
+                TextButton(onClick = onResetDefault) {
+                    Text("恢复默认")
+                }
+                TextButton(onClick = onDismiss) {
+                    Text("取消")
+                }
+            }
+        }
+    )
+}
+
+@Composable
+private fun AppPickerDialog(
+    apps: List<InstalledAppInfo>,
+    isLoading: Boolean,
+    whitelistPackages: Set<String>,
+    onToggleApp: (InstalledAppInfo, Boolean) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var query by remember { mutableStateOf("") }
+    val filtered = remember(apps, query) {
+        val q = query.trim().lowercase()
+        if (q.isEmpty()) apps
+        else apps.filter {
+            it.appName.lowercase().contains(q) || it.packageName.lowercase().contains(q)
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("选择白名单应用") },
+        text = {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    placeholder = { Text("搜索应用名或包名") },
+                    leadingIcon = {
+                        Icon(imageVector = Icons.Rounded.Search, contentDescription = null)
+                    }
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                if (isLoading) {
+                    Text(
+                        text = "正在加载已安装应用…",
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(vertical = 16.dp)
+                    )
+                } else {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 320.dp)
+                    ) {
+                        items(filtered, key = { it.packageName }) { app ->
+                            val checked = app.packageName in whitelistPackages
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Checkbox(
+                                    checked = checked,
+                                    onCheckedChange = { onToggleApp(app, it) }
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = app.appName,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                    Text(
+                                        text = app.packageName,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                            HorizontalDivider()
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("完成")
+            }
+        }
+    )
+}
+
+@Composable
+private fun ManualPackageDialog(
+    onDismiss: () -> Unit,
+    onConfirm: (String) -> Unit
+) {
+    var pkg by remember { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("手动添加白名单包名") },
+        text = {
+            OutlinedTextField(
+                value = pkg,
+                onValueChange = { pkg = it },
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true,
+                label = { Text("应用包名") },
+                placeholder = { Text("例如 com.tencent.mm") }
+            )
+        },
+        confirmButton = {
+            Button(
+                onClick = { onConfirm(pkg) },
+                enabled = pkg.isNotBlank()
+            ) {
+                Text("加入白名单")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("取消")
+            }
+        }
+    )
+}
