@@ -10,6 +10,7 @@ import android.os.SystemClock
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import android.view.inputmethod.InputMethodManager
 import com.koori.skipad.data.SkipRepository
 import com.koori.skipad.data.model.AppSettings
@@ -84,7 +85,9 @@ class AdSkipAccessibilityService : AccessibilityService() {
             return
         }
 
-        val pkg = event.packageName?.toString()?.takeIf { it.isNotBlank() } ?: return
+        val pkg = event.packageName?.toString()?.takeIf { it.isNotBlank() }
+            ?: rootInActiveWindow?.packageName?.toString()?.takeIf { it.isNotBlank() }
+            ?: return
         val exempt = isPackageExempt(pkg, settings)
 
         if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
@@ -94,6 +97,13 @@ class AdSkipAccessibilityService : AccessibilityService() {
                 windowDurationMs = settings.detectionWindowMs
             )
             if (exempt) return
+        } else {
+            if (exempt) return
+            sessionGuard.ensureSessionOnContentChanged(
+                packageName = pkg,
+                isExempt = false,
+                windowDurationMs = settings.detectionWindowMs
+            )
         }
 
         val permit = sessionGuard.acquireScanPermit(
@@ -102,34 +112,43 @@ class AdSkipAccessibilityService : AccessibilityService() {
             ignoreThrottle = (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED)
         ) ?: return
 
-        val rootNode = rootInActiveWindow ?: return
-        val rootPkg = rootNode.packageName?.toString()
-        if (!rootPkg.isNullOrBlank() && rootPkg != pkg) {
-            return
-        }
+        val candidateRoots = collectCandidateRoots(settings)
+        if (candidateRoots.isEmpty()) return
 
         val metrics = resources.displayMetrics
         val screenWidth = metrics.widthPixels
         val screenHeight = metrics.heightPixels
 
-        val matchResult = AdRuleMatcher.findMatch(
-            rootNode = rootNode,
-            packageName = pkg,
-            exactRules = cachedRules,
-            genericKeywordEnabled = settings.genericKeywordEnabled,
-            screenWidth = screenWidth,
-            screenHeight = screenHeight,
-            sessionElapsedMs = permit.elapsedMs
-        ) ?: return
+        var matchResult: AdRuleMatcher.MatchResult? = null
+        var matchedPkg = pkg
+        for ((rootPkg, rootNode) in candidateRoots) {
+            val effectivePkg = rootPkg.ifBlank { pkg }
+            val result = AdRuleMatcher.findMatch(
+                rootNode = rootNode,
+                packageName = effectivePkg,
+                exactRules = cachedRules,
+                genericKeywordEnabled = settings.genericKeywordEnabled,
+                screenWidth = screenWidth,
+                screenHeight = screenHeight,
+                sessionElapsedMs = permit.elapsedMs
+            )
+            if (result != null) {
+                matchResult = result
+                matchedPkg = effectivePkg
+                break
+            }
+        }
+        if (matchResult == null) return
 
-        if (!sessionGuard.tryLockTrigger(permit.sessionId)) {
+        if (!sessionGuard.tryBeginTrigger(permit.sessionId)) {
             return
         }
 
         executeSkipAction(
             matchResult = matchResult,
-            packageName = pkg,
+            packageName = matchedPkg,
             sessionId = permit.sessionId,
+            forceGestureOnly = permit.forceGestureOnly || matchResult.preferGesture,
             screenWidth = screenWidth,
             screenHeight = screenHeight
         )
@@ -147,27 +166,61 @@ class AdSkipAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
+    /**
+     * 收集当前屏幕可见的应用窗口根节点：
+     * 1. 优先扫描 rootInActiveWindow；
+     * 2. 补充扫描其他 TYPE_APPLICATION 窗口（覆盖第三方广告 SDK 的 Dialog / PopupWindow / 浮层开屏）。
+     */
+    private fun collectCandidateRoots(settings: AppSettings): List<Pair<String, AccessibilityNodeInfo>> {
+        val result = ArrayList<Pair<String, AccessibilityNodeInfo>>(3)
+        val seenWindowIds = HashSet<Int>()
+
+        rootInActiveWindow?.let { activeRoot ->
+            val activePkg = activeRoot.packageName?.toString().orEmpty()
+            if (activePkg.isBlank() || !isPackageExempt(activePkg, settings)) {
+                seenWindowIds.add(activeRoot.windowId)
+                result.add(activePkg to activeRoot)
+            }
+        }
+
+        val allWindows = runCatching { windows }.getOrNull().orEmpty()
+        for (window in allWindows) {
+            if (window.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
+            if (window.id in seenWindowIds) continue
+            val root = runCatching { window.root }.getOrNull() ?: continue
+            val rootPkg = root.packageName?.toString().orEmpty()
+            if (rootPkg.isNotBlank() && isPackageExempt(rootPkg, settings)) continue
+            seenWindowIds.add(window.id)
+            result.add(rootPkg to root)
+        }
+        return result
+    }
+
     private fun executeSkipAction(
         matchResult: AdRuleMatcher.MatchResult,
         packageName: String,
         sessionId: Long,
+        forceGestureOnly: Boolean,
         screenWidth: Int,
         screenHeight: Int
     ) {
         when (matchResult) {
             is AdRuleMatcher.MatchResult.NodeTarget -> {
-                // 通道 1: 节点 / 父节点 ACTION_CLICK
-                val clickChannel = tryNodeOrParentClick(
-                    node = matchResult.node,
-                    screenWidth = screenWidth,
-                    screenHeight = screenHeight
-                )
-                if (clickChannel != null) {
-                    recordSkipLog(packageName, matchResult, clickChannel)
-                    return
+                if (!forceGestureOnly) {
+                    // 通道 1: 节点 / 父节点 ACTION_CLICK
+                    val clickChannel = tryNodeOrParentClick(
+                        node = matchResult.node,
+                        screenWidth = screenWidth,
+                        screenHeight = screenHeight
+                    )
+                    if (clickChannel != null) {
+                        sessionGuard.markNodeClickDispatched(sessionId)
+                        recordSkipLog(packageName, matchResult, clickChannel)
+                        return
+                    }
                 }
 
-                // 通道 2: dispatchGesture 坐标手势点击兜底
+                // 通道 2: dispatchGesture 坐标手势点击（ACTION_CLICK 不可用 / 广告 SDK 优先手势 / 二次补刀）
                 val targetX = matchResult.bounds.exactCenterX()
                 val targetY = matchResult.bounds.exactCenterY()
                 dispatchTapGesture(
@@ -176,6 +229,7 @@ class AdSkipAccessibilityService : AccessibilityService() {
                     screenWidth = screenWidth,
                     screenHeight = screenHeight,
                     onSuccess = {
+                        sessionGuard.markGestureClickCompleted(sessionId)
                         recordSkipLog(packageName, matchResult, SkipActionChannel.GESTURE_CLICK)
                     },
                     onFailure = {
@@ -191,6 +245,7 @@ class AdSkipAccessibilityService : AccessibilityService() {
                     screenWidth = screenWidth,
                     screenHeight = screenHeight,
                     onSuccess = {
+                        sessionGuard.markGestureClickCompleted(sessionId)
                         recordSkipLog(packageName, matchResult, SkipActionChannel.GESTURE_CLICK)
                     },
                     onFailure = {
@@ -345,7 +400,7 @@ class AdSkipAccessibilityService : AccessibilityService() {
     companion object {
         private const val TAG = "AdSkipService"
         private const val MAX_PARENT_CLIMB_DEPTH = 3
-        private const val GESTURE_TAP_DURATION_MS = 45L
+        private const val GESTURE_TAP_DURATION_MS = 50L
 
         private val BUILTIN_SYSTEM_EXEMPT_PACKAGES = setOf(
             "android",

@@ -10,21 +10,45 @@ import java.util.Locale
 /**
  * 两级广告跳过规则匹配引擎：
  * - Level 1: JSON 精准规则（packageName + viewId / text / 相对坐标）
- * - Level 2: 通用关键词正则（跳过 / Skip 等）+ 严格防误触校验（文本 <= 12，宽高 <= 屏幕 1/3）
+ * - Level 2: 通用匹配（系统原生文本索引 + 通用关键词正则 + 主流广告 SDK 通用 viewId 兜底）
+ *   所有通用匹配均强制校验防误触底线：文本 <= 12 字、可见非输入框、控件宽高均 <= 屏幕 1/3。
  */
 object AdRuleMatcher {
 
     const val MAX_GENERIC_TEXT_LENGTH = 12
     private const val MAX_EXACT_TEXT_LENGTH = 24
-    private const val MAX_TRAVERSE_NODES = 260
-    private const val MAX_TRAVERSE_DEPTH = 18
+    private const val MAX_TRAVERSE_NODES = 600
+    private const val MAX_TRAVERSE_DEPTH = 30
+
+    /**
+     * 系统原生 findAccessibilityNodeInfosByText 快速检索种子词
+     * （可穿透深层节点树，避免 BFS 截断漏掉广告 SDK 嵌套控件）
+     */
+    private val NATIVE_TEXT_SEEDS = listOf(
+        "跳过",
+        "Skip",
+        "SKIP",
+        "关闭广告"
+    )
 
     /**
      * 通用开屏跳过按钮正则：
-     * 覆盖常见形态：跳过、跳过广告、点击跳过、关闭广告、3s 跳过、跳过 5、5秒跳过、Skip、Skip Ad、Skip 3s
+     * 覆盖常见变体：
+     * 跳过、跳过广告、跳过此广告、点击跳过、关闭广告、
+     * 3s 跳过、3s | 跳过、3秒·跳过、5 | 跳过广告、
+     * 跳过 5、跳过 5s、跳过 5 秒、跳过 | 3s、跳过(3)、跳过（3s）、跳过>、
+     * Skip、Skip Ad、Skip 3s、3s | Skip、3s 关闭、关闭 3s
      */
     private val GENERIC_SKIP_REGEX = Regex(
-        pattern = """^(?:\d{1,2}\s*[sS秒]?\s*)?(?:点击\s*)?(?:跳过(?:广告)?|关闭广告|skip(?:\s*ad)?)(?:\s*[\|·•/\(\[]?\s*\d{1,2}\s*[sS秒]?[\)\]]?)?$""",
+        pattern = """^(?:\d{1,2}\s*[sS秒]?\s*[\|丨·•/\-\s]?\s*)?(?:点击\s*)?(?:跳过(?:此?广告)?|关闭广告|skip(?:\s*ad)?)(?:\s*[\|丨·•/\(\[（【\-\s]?\s*\d{1,2}\s*[sS秒]?[\)\]）】]?)?\s*[>›»]?$""",
+        option = RegexOption.IGNORE_CASE
+    )
+
+    /**
+     * 仅在带有明确倒计时数字时才匹配纯“关闭”按钮（如 "3s 关闭"、"关闭 3s"、"关闭|3"），防止误点普通关闭按钮
+     */
+    private val COUNTDOWN_CLOSE_REGEX = Regex(
+        pattern = """^(?:\d{1,2}\s*[sS秒]\s*[\|丨·•/\-\s]?\s*关闭|关闭\s*[\|丨·•/\(\[（【\-\s]?\s*\d{1,2}\s*[sS秒]?[\)\]）】]?)$""",
         option = RegexOption.IGNORE_CASE
     )
 
@@ -45,22 +69,53 @@ object AdRuleMatcher {
         "跳过实名",
         "跳过权限",
         "跳过教程",
+        "跳过检测",
+        "跳过认证",
+        "跳过注册",
         "skip login",
         "skip intro",
-        "skip setup"
+        "skip setup",
+        "skip step"
+    )
+
+    /**
+     * 小众 App 常见聚合/第三方广告 SDK（穿山甲、优量汇、快手、TopOn、百青藤、SigMob 等）
+     * 的高置信度开屏跳过按钮 viewId 关键词（需同时满足可见 + 尺寸 <= 屏幕 1/3）
+     */
+    private val GENERIC_AD_SDK_VIEW_ID_TOKENS = listOf(
+        "tt_splash_skip",
+        "tt_splash_top_skip",
+        "ksad_splash_skip",
+        "ksad_skip_view",
+        "anythink_myoffer_splash_skip",
+        "gdt_splash_skip",
+        "splash_skip_btn",
+        "splash_skip_view",
+        "splash_skip_tv",
+        "ad_skip_btn",
+        "ad_skip_view",
+        "btn_splash_skip",
+        "tv_splash_skip",
+        "iv_splash_skip",
+        "ms_skipview",
+        "beizi_skip",
+        "sig_ad_close",
+        "wind_skip"
     )
 
     sealed class MatchResult {
         abstract val matchType: RuleMatchType
         abstract val ruleName: String
         abstract val matchedText: String
+        abstract val preferGesture: Boolean
 
         data class NodeTarget(
             val node: AccessibilityNodeInfo,
             val bounds: Rect,
             override val matchType: RuleMatchType,
             override val ruleName: String,
-            override val matchedText: String
+            override val matchedText: String,
+            override val preferGesture: Boolean = false
         ) : MatchResult()
 
         data class CoordinateTarget(
@@ -68,7 +123,8 @@ object AdRuleMatcher {
             val y: Float,
             override val matchType: RuleMatchType,
             override val ruleName: String,
-            override val matchedText: String
+            override val matchedText: String,
+            override val preferGesture: Boolean = true
         ) : MatchResult()
     }
 
@@ -94,9 +150,9 @@ object AdRuleMatcher {
         )
         if (exactMatch != null) return exactMatch
 
-        // Level 2: 通用关键词正则 + 防误触校验
+        // Level 2: 通用关键词正则 + 广告 SDK 通用 viewId 兜底
         if (!genericKeywordEnabled) return null
-        return matchGenericKeyword(
+        return matchGeneric(
             rootNode = rootNode,
             screenWidth = screenWidth,
             screenHeight = screenHeight
@@ -134,7 +190,8 @@ object AdRuleMatcher {
                             bounds = rect,
                             matchType = RuleMatchType.EXACT_RULE,
                             ruleName = rule.name,
-                            matchedText = label
+                            matchedText = label,
+                            preferGesture = isAdSdkNode(node)
                         )
                     }
                 }
@@ -161,7 +218,8 @@ object AdRuleMatcher {
                             bounds = rect,
                             matchType = RuleMatchType.EXACT_RULE,
                             ruleName = rule.name,
-                            matchedText = text
+                            matchedText = text,
+                            preferGesture = isAdSdkNode(node)
                         )
                     }
                 }
@@ -183,44 +241,56 @@ object AdRuleMatcher {
         return null
     }
 
-    private fun matchGenericKeyword(
+    private fun matchGeneric(
         rootNode: AccessibilityNodeInfo,
         screenWidth: Int,
         screenHeight: Int
     ): MatchResult? {
+        // 2.1 优先使用系统原生文本索引：无视嵌套深度和节点数上限，快速定位深层广告 SDK 的跳过按钮
+        for (seed in NATIVE_TEXT_SEEDS) {
+            val candidates = runCatching {
+                rootNode.findAccessibilityNodeInfosByText(seed)
+            }.getOrNull().orEmpty()
+
+            for (node in candidates) {
+                val matched = evaluateGenericTextNode(node, screenWidth, screenHeight)
+                if (matched != null) return matched
+            }
+        }
+
+        // 2.2 兜底 BFS 遍历：覆盖 contentDescription、倒计时“关闭”以及无文本的广告 SDK 跳过 viewId
         val queue = ArrayDeque<Pair<AccessibilityNodeInfo, Int>>()
         queue.add(rootNode to 0)
         var visited = 0
+        var sdkViewIdFallback: MatchResult.NodeTarget? = null
 
         while (queue.isNotEmpty() && visited < MAX_TRAVERSE_NODES) {
             val (node, depth) = queue.removeFirst()
             visited++
 
-            val text = extractNodeText(node)
-            if (text != null) {
-                val rect = Rect()
-                node.getBoundsInScreen(rect)
-                val isEditable = node.isEditable ||
-                    node.className?.toString()?.contains("EditText", ignoreCase = true) == true
-                val isOnScreen = isCenterInsideScreen(rect, screenWidth, screenHeight)
+            val textMatched = evaluateGenericTextNode(node, screenWidth, screenHeight)
+            if (textMatched != null) return textMatched
 
-                if (isOnScreen && isValidGenericCandidate(
-                        rawText = text,
-                        width = rect.width(),
-                        height = rect.height(),
-                        screenWidth = screenWidth,
-                        screenHeight = screenHeight,
-                        isVisible = node.isVisibleToUser,
-                        isEditable = isEditable
-                    )
-                ) {
-                    return MatchResult.NodeTarget(
-                        node = node,
-                        bounds = rect,
-                        matchType = RuleMatchType.GENERIC_KEYWORD,
-                        ruleName = "通用关键词规则",
-                        matchedText = normalizeText(text)
-                    )
+            if (sdkViewIdFallback == null) {
+                val viewId = node.viewIdResourceName
+                if (isGenericAdSdkSkipViewId(viewId)) {
+                    val rect = Rect()
+                    node.getBoundsInScreen(rect)
+                    val isEditable = isNodeEditable(node)
+                    if (!isEditable &&
+                        isVisibleOnScreen(node, rect, screenWidth, screenHeight) &&
+                        isValidGenericBounds(rect.width(), rect.height(), screenWidth, screenHeight)
+                    ) {
+                        val shortId = viewId!!.substringAfter(":id/", viewId)
+                        sdkViewIdFallback = MatchResult.NodeTarget(
+                            node = node,
+                            bounds = rect,
+                            matchType = RuleMatchType.GENERIC_KEYWORD,
+                            ruleName = "通用广告SDK节点",
+                            matchedText = extractNodeText(node)?.take(MAX_GENERIC_TEXT_LENGTH) ?: shortId,
+                            preferGesture = true
+                        )
+                    }
                 }
             }
 
@@ -232,7 +302,41 @@ object AdRuleMatcher {
                 }
             }
         }
-        return null
+        return sdkViewIdFallback
+    }
+
+    private fun evaluateGenericTextNode(
+        node: AccessibilityNodeInfo,
+        screenWidth: Int,
+        screenHeight: Int
+    ): MatchResult.NodeTarget? {
+        val text = extractNodeText(node) ?: return null
+        val rect = Rect()
+        node.getBoundsInScreen(rect)
+        if (!isCenterInsideScreen(rect, screenWidth, screenHeight)) return null
+
+        val isEditable = isNodeEditable(node)
+        if (!isValidGenericCandidate(
+                rawText = text,
+                width = rect.width(),
+                height = rect.height(),
+                screenWidth = screenWidth,
+                screenHeight = screenHeight,
+                isVisible = node.isVisibleToUser,
+                isEditable = isEditable
+            )
+        ) {
+            return null
+        }
+
+        return MatchResult.NodeTarget(
+            node = node,
+            bounds = rect,
+            matchType = RuleMatchType.GENERIC_KEYWORD,
+            ruleName = "通用关键词规则",
+            matchedText = normalizeText(text),
+            preferGesture = isAdSdkNode(node)
+        )
     }
 
     /**
@@ -275,7 +379,13 @@ object AdRuleMatcher {
         val lower = normalized.lowercase()
         if (EXCLUDED_PHRASES.any { lower.contains(it) }) return false
 
-        return GENERIC_SKIP_REGEX.matches(normalized)
+        return GENERIC_SKIP_REGEX.matches(normalized) || COUNTDOWN_CLOSE_REGEX.matches(normalized)
+    }
+
+    fun isGenericAdSdkSkipViewId(viewIdResourceName: String?): Boolean {
+        if (viewIdResourceName.isNullOrBlank()) return false
+        val lower = viewIdResourceName.lowercase()
+        return GENERIC_AD_SDK_VIEW_ID_TOKENS.any { lower.contains(it) }
     }
 
     fun normalizeText(raw: String): String {
@@ -288,6 +398,21 @@ object AdRuleMatcher {
         val trimmed = rawId.trim()
         if (trimmed.isEmpty()) return null
         return if (trimmed.contains(":id/")) trimmed else "$packageName:id/$trimmed"
+    }
+
+    private fun isAdSdkNode(node: AccessibilityNodeInfo): Boolean {
+        val id = node.viewIdResourceName?.lowercase().orEmpty()
+        return id.contains("tt_splash") ||
+            id.contains("ksad_") ||
+            id.contains("gdt_") ||
+            id.contains("anythink_") ||
+            id.contains("beizi_") ||
+            id.contains("sig_")
+    }
+
+    private fun isNodeEditable(node: AccessibilityNodeInfo): Boolean {
+        return node.isEditable ||
+            node.className?.toString()?.contains("EditText", ignoreCase = true) == true
     }
 
     private fun extractNodeText(node: AccessibilityNodeInfo): String? {

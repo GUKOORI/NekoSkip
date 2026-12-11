@@ -7,19 +7,30 @@ import org.junit.Test
 class AdRuleMatcherTest {
 
     @Test
-    fun matchesCommonSplashSkipKeywords() {
+    fun matchesCommonAndNicheSplashSkipKeywords() {
         val validSamples = listOf(
             "跳过",
             "跳过广告",
+            "跳过此广告",
             "点击跳过",
             "关闭广告",
             "3s 跳过",
+            "3s | 跳过",
+            "3秒·跳过",
+            "5 | 跳过广告",
             "跳过 5s",
+            "跳过 | 3s",
+            "跳过 5 秒",
             "5秒跳过",
             "Skip",
             "Skip Ad",
             "Skip 3s",
-            "跳过(3)"
+            "3s | Skip",
+            "跳过(3)",
+            "跳过（3s）",
+            "跳过>",
+            "3s 关闭",
+            "关闭 3s"
         )
         validSamples.forEach { sample ->
             assertTrue("Expected match for: $sample", AdRuleMatcher.isGenericSkipText(sample))
@@ -34,6 +45,7 @@ class AdRuleMatcherTest {
             "跳过片头",
             "跳过权限",
             "Skip Login",
+            "关闭", // 无倒计时的纯“关闭”拒绝以防误触普通弹窗
             "点击这里跳过本条非常长的开屏广告提示",
             "立即查看详情",
             ""
@@ -44,6 +56,14 @@ class AdRuleMatcherTest {
     }
 
     @Test
+    fun matchesKnownThirdPartyAdSdkSkipViewIds() {
+        assertTrue(AdRuleMatcher.isGenericAdSdkSkipViewId("com.niche.app:id/tt_splash_skip_btn"))
+        assertTrue(AdRuleMatcher.isGenericAdSdkSkipViewId("com.niche.app:id/ksad_splash_skip_view"))
+        assertTrue(AdRuleMatcher.isGenericAdSdkSkipViewId("com.niche.app:id/anythink_myoffer_splash_skip"))
+        assertFalse(AdRuleMatcher.isGenericAdSdkSkipViewId("com.niche.app:id/btn_submit_order"))
+    }
+
+    @Test
     fun enforcesOneThirdScreenSizeAndVisibilityGuard() {
         val screenW = 1080
         val screenH = 2400
@@ -51,7 +71,7 @@ class AdRuleMatcherTest {
         // 正常右上角跳过胶囊按钮
         assertTrue(
             AdRuleMatcher.isValidGenericCandidate(
-                rawText = "跳过 3s",
+                rawText = "跳过 | 3s",
                 width = 200,
                 height = 96,
                 screenWidth = screenW,
