@@ -3,7 +3,11 @@ name: Build Debug APK
 on:
   push:
     branches: [ main, master ]
+    tags: [ 'v*' ]
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -42,3 +46,33 @@ jobs:
           name: NekoSkip-debug-apk
           path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
+
+      - name: Publish APK to GitHub Releases
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          APK_SRC=$(ls app/build/outputs/apk/debug/*.apk | head -n 1)
+          APK_OUT="NekoSkip-${TAG_NAME}.apk"
+          cp "$APK_SRC" "$APK_OUT"
+
+          cat << 'EOF' > release_notes.md
+          ## 喵跳跳 (NekoSkip) 自动构建发布
+
+          - 直接点击下方 `NekoSkip-*.apk` 即可下载安装（无需解压 `.zip`）。
+          - 适用于 **Android 8.0+ (minSdk 26)**，纯本地离线运行，无网络权限。
+
+          ### 首次安装开启无障碍（Android 13 / 14+）
+          1. 安装并打开「喵跳跳」，若在系统无障碍列表中开关呈灰色，请先点击首页 **「打开应用信息」** → 右上角 **「⋮」** → **「允许受限设置」**；
+          2. 前往系统 **无障碍 / 辅助功能 → 已下载的应用**，开启 **「喵跳跳 · 开屏广告自动跳过」**；
+          3. 建议在首页开启 **「忽略电池优化」** 并在后台多任务卡片加锁，防止被系统清理。
+          EOF
+
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" "$APK_OUT" --clobber
+          else
+            gh release create "$TAG_NAME" "$APK_OUT" \
+              --title "NekoSkip ${TAG_NAME}" \
+              --notes-file release_notes.md
+          fi
