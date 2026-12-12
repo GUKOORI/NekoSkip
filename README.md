@@ -30,22 +30,6 @@
    - 检测时间窗滑块（2.0s–8.0s）、跳过成功 Toast 轻提示开关、热启动检测开关；
    - 支持剪贴板一键复制/合并导入 JSON、本地 `.json` 文件导入导出（SAF 零存储权限）、表单新建与单条删除规则；日志页支持搜索筛选与一键复制包名。
 
-## 固定签名配置（支持平滑覆盖更新）
-
-GitHub Actions 默认在无 Secrets 时编译 Debug APK（每次云端临时签名不同，升级需先卸旧版）。若希望今后每次发布新版都能**直接覆盖安装、保留所有规则与无障碍权限**，只需在仓库 **Settings → Secrets and variables → Actions** 配置以下 4 个 Secret：
-
-1. 本地生成一次密钥库：
-   ```bash
-   keytool -genkeypair -v -keystore nekoskip-release.jks -alias nekoskip -keyalg RSA -keysize 2048 -validity 10000
-   ```
-2. 将 `nekoskip-release.jks` 转为 Base64 并填入 Secrets：
-   - `NEKOSKIP_KEYSTORE_BASE64`：`.jks` 文件的 Base64 文本
-   - `NEKOSKIP_KEYSTORE_PASSWORD`：密钥库密码
-   - `NEKOSKIP_KEY_ALIAS`：`nekoskip`
-   - `NEKOSKIP_KEY_PASSWORD`：密钥密码
-
-配置完成后，GitHub Actions 会自动切换为 `assembleRelease` 固定签名构建并挂载到 Releases。
-
 ## 开源协议
 
 本项目基于 [MIT License](LICENSE) 开源，欢迎自由 Fork、修改与二次开发（如定制长辈友好引导版等）。
