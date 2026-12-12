@@ -7,7 +7,7 @@ plugins {
 
 val releaseKeystoreFile = System.getenv("NEKOSKIP_KEYSTORE_PATH")
     ?.takeIf { it.isNotBlank() }
-    ?.let { java.io.File(it) }
+    ?.let { file(it) }
     ?.takeIf { it.exists() }
 val releaseKeystorePassword = System.getenv("NEKOSKIP_KEYSTORE_PASSWORD").orEmpty()
 val releaseKeyAlias = System.getenv("NEKOSKIP_KEY_ALIAS").orEmpty()
