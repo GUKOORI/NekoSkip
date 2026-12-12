@@ -47,7 +47,7 @@ jobs:
         run: |
           if [ -n "$KEYSTORE_B64" ] && [ -n "$KEYSTORE_PWD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PWD" ]; then
             mkdir -p "$RUNNER_TEMP/signing"
-            echo "$KEYSTORE_B64" | base64 --decode > "$RUNNER_TEMP/signing/release.jks"
+            printf '%s' "$KEYSTORE_B64" | tr -d '\r\n ' | base64 --decode > "$RUNNER_TEMP/signing/release.jks"
             echo "NEKOSKIP_KEYSTORE_PATH=$RUNNER_TEMP/signing/release.jks" >> "$GITHUB_ENV"
             echo "NEKOSKIP_KEYSTORE_PASSWORD=$KEYSTORE_PWD" >> "$GITHUB_ENV"
             echo "NEKOSKIP_KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
