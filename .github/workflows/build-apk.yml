@@ -1,4 +1,4 @@
-name: Build Debug APK
+name: Build APK & Release
 
 on:
   push:
@@ -37,14 +37,55 @@ jobs:
       - name: Run unit tests
         run: gradle testDebugUnitTest --stacktrace
 
+      - name: Prepare optional stable release keystore
+        id: signing
+        env:
+          KEYSTORE_B64: ${{ secrets.NEKOSKIP_KEYSTORE_BASE64 }}
+          KEYSTORE_PWD: ${{ secrets.NEKOSKIP_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.NEKOSKIP_KEY_ALIAS }}
+          KEY_PWD: ${{ secrets.NEKOSKIP_KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ] && [ -n "$KEYSTORE_PWD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PWD" ]; then
+            mkdir -p "$RUNNER_TEMP/signing"
+            echo "$KEYSTORE_B64" | base64 --decode > "$RUNNER_TEMP/signing/release.jks"
+            echo "NEKOSKIP_KEYSTORE_PATH=$RUNNER_TEMP/signing/release.jks" >> "$GITHUB_ENV"
+            echo "NEKOSKIP_KEYSTORE_PASSWORD=$KEYSTORE_PWD" >> "$GITHUB_ENV"
+            echo "NEKOSKIP_KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "NEKOSKIP_KEY_PASSWORD=$KEY_PWD" >> "$GITHUB_ENV"
+            echo "has_signing=true" >> "$GITHUB_OUTPUT"
+            echo "Using stable release keystore from GitHub Secrets."
+          else
+            echo "has_signing=false" >> "$GITHUB_OUTPUT"
+            echo "No release keystore secrets configured; building Debug APK."
+          fi
+
+      - name: Build signed Release APK
+        if: steps.signing.outputs.has_signing == 'true'
+        run: gradle assembleRelease --stacktrace
+
       - name: Build Debug APK
+        if: steps.signing.outputs.has_signing != 'true'
         run: gradle assembleDebug --stacktrace
 
-      - name: Upload Debug APK artifact
+      - name: Locate built APK
+        id: apk
+        run: |
+          if [ "${{ steps.signing.outputs.has_signing }}" = "true" ]; then
+            APK_PATH=$(ls app/build/outputs/apk/release/*-release.apk | head -n 1)
+            VARIANT="release"
+          else
+            APK_PATH=$(ls app/build/outputs/apk/debug/*.apk | head -n 1)
+            VARIANT="debug"
+          fi
+          echo "path=$APK_PATH" >> "$GITHUB_OUTPUT"
+          echo "variant=$VARIANT" >> "$GITHUB_OUTPUT"
+          echo "Built APK ($VARIANT): $APK_PATH"
+
+      - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: NekoSkip-debug-apk
-          path: app/build/outputs/apk/debug/*.apk
+          name: NekoSkip-${{ steps.apk.outputs.variant }}-apk
+          path: ${{ steps.apk.outputs.path }}
           if-no-files-found: error
 
       - name: Publish APK to GitHub Releases
@@ -52,19 +93,27 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG_NAME: ${{ github.ref_name }}
+          APK_SRC: ${{ steps.apk.outputs.path }}
+          APK_VARIANT: ${{ steps.apk.outputs.variant }}
         run: |
-          APK_SRC=$(ls app/build/outputs/apk/debug/*.apk | head -n 1)
           APK_OUT="NekoSkip-${TAG_NAME}.apk"
           cp "$APK_SRC" "$APK_OUT"
 
           cat << 'EOF' > release_notes.md
-          ## 喵跳跳 (NekoSkip) 自动构建发布
+          ## 喵跳跳 (NekoSkip) 发布版本
 
           - 直接点击下方 `NekoSkip-*.apk` 即可下载安装（无需解压 `.zip`）。
           - 适用于 **Android 8.0+ (minSdk 26)**，纯本地离线运行，无网络权限。
 
+          ### Phase 2 核心特性
+          - 🎯 **无障碍悬浮抓点准星器**：无需额外悬浮窗权限，拖动红圈对准任意硬碴跳过按钮，一键提取 `viewId` / 文本或归一化相对坐标生成精准规则（抓点期间自动挂起跳过防止抢点）。
+          - 👴 **厂商专属 3 步开启向导 & 长辈大字模式**：自动识别小米/红米、OPPO/一加、vivo/iQOO、华为/荣耀等系统，直接指明「已下载的应用」路径，支持右上角一键切换长辈大字引导视图。
+          - ⚙️ **进阶设置**：检测时间窗滑块（2.0s–8.0s）、跳过成功 Toast 轻提示开关、热启动广告重开开关。
+          - 📤 **规则分享与管理**：剪贴板一键复制/合并导入、本地 `.json` 文件导入导出、手动表单新建与单条规则删除。
+          - 📱 **高分屏与热启动优化**：支持 2700px+/2K 真实物理全屏坐标及息屏/切出再切回热启动广告识别。
+
           ### 首次安装开启无障碍（Android 13 / 14+）
-          1. 安装并打开「喵跳跳」，若在系统无障碍列表中开关呈灰色，请先点击首页 **「打开应用信息」** → 右上角 **「⋮」** → **「允许受限设置」**；
+          1. 安装并打开「喵跳跳」，若在系统无障碍列表中开关呈灰色，请先点击首页 **「应用信息」** → 右上角 **「⋮」** → **「允许受限设置」**；
           2. 前往系统 **无障碍 / 辅助功能 → 已下载的应用**，开启 **「喵跳跳 · 开屏广告自动跳过」**；
           3. 建议在首页开启 **「忽略电池优化」** 并在后台多任务卡片加锁，防止被系统清理。
           EOF

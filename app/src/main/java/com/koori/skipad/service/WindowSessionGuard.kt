@@ -58,7 +58,8 @@ class WindowSessionGuard(
         packageName: String,
         isExempt: Boolean,
         windowDurationMs: Long = DEFAULT_DETECTION_WINDOW_MS,
-        windowClassName: String? = null
+        windowClassName: String? = null,
+        allowHotResume: Boolean = true
     ): Long? {
         if (packageName.isBlank() || isExempt) {
             activeSession = null
@@ -77,9 +78,10 @@ class WindowSessionGuard(
             }
 
             // 场景 1: 用户切出去较久（如 ROM 吞掉了桌面/白名单切出事件），超过 10s 后切回本 App -> 重开时间窗
-            val isHotResumeAfterIdle = idleSinceLastEvent >= hotResumeIdleThresholdMs
+            val isHotResumeAfterIdle = allowHotResume && idleSinceLastEvent >= hotResumeIdleThresholdMs
             // 场景 2: 明确拉起了热启动开屏广告 Activity/Dialog，且距上次点击已过冷却期 -> 重开时间窗
-            val isExplicitHotSplash = isLikelySplashOrAdClass(windowClassName) &&
+            val isExplicitHotSplash = allowHotResume &&
+                isLikelySplashOrAdClass(windowClassName) &&
                 sinceLastTrigger >= splashReopenCooldownMs &&
                 (now > current.expiresAtMs || current.isFullyLocked())
 
@@ -115,7 +117,8 @@ class WindowSessionGuard(
     fun ensureSessionOnContentChanged(
         packageName: String,
         isExempt: Boolean,
-        windowDurationMs: Long = DEFAULT_DETECTION_WINDOW_MS
+        windowDurationMs: Long = DEFAULT_DETECTION_WINDOW_MS,
+        allowHotResume: Boolean = true
     ) {
         if (packageName.isBlank() || isExempt) return
         val now = clock()
@@ -124,7 +127,7 @@ class WindowSessionGuard(
             openNewSession(packageName, now, windowDurationMs)
         } else {
             val idleSinceLastEvent = now - current.lastEventAtMs
-            if (idleSinceLastEvent >= hotResumeIdleThresholdMs) {
+            if (allowHotResume && idleSinceLastEvent >= hotResumeIdleThresholdMs) {
                 openNewSession(packageName, now, windowDurationMs)
             } else {
                 current.lastEventAtMs = now

@@ -5,6 +5,16 @@ plugins {
     alias(libs.plugins.kotlin.serialization)
 }
 
+val releaseKeystorePath = System.getenv("NEKOSKIP_KEYSTORE_PATH")
+val releaseKeystorePassword = System.getenv("NEKOSKIP_KEYSTORE_PASSWORD")
+val releaseKeyAlias = System.getenv("NEKOSKIP_KEY_ALIAS")
+val releaseKeyPassword = System.getenv("NEKOSKIP_KEY_PASSWORD")
+val hasReleaseSigning = !releaseKeystorePath.isNullOrBlank() &&
+    java.io.File(releaseKeystorePath).exists() &&
+    !releaseKeystorePassword.isNullOrBlank() &&
+    !releaseKeyAlias.isNullOrBlank() &&
+    !releaseKeyPassword.isNullOrBlank()
+
 android {
     namespace = "com.koori.skipad"
     compileSdk = 34
@@ -13,12 +23,23 @@ android {
         applicationId = "com.koori.skipad"
         minSdk = 26
         targetSdk = 34
-        versionCode = 3
-        versionName = "0.1.2-mvp"
+        versionCode = 4
+        versionName = "0.2.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
             useSupportLibrary = true
+        }
+    }
+
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("stableRelease") {
+                storeFile = java.io.File(releaseKeystorePath!!)
+                storePassword = releaseKeystorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
         }
     }
 
@@ -29,6 +50,9 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("stableRelease")
+            }
         }
     }
 

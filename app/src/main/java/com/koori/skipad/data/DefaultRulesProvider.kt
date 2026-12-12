@@ -41,8 +41,8 @@ object DefaultRulesProvider {
                         "规则 ${rule.id} 的 relativePoint 坐标必须在 0.0 ~ 1.0 之间"
                     }
                 }
-                require(rule.delayMs in 0L..4500L) {
-                    "规则 ${rule.id} 的 delayMs 必须在 0 ~ 4500ms 之间"
+                require(rule.delayMs in 0L..8000L) {
+                    "规则 ${rule.id} 的 delayMs 必须在 0 ~ 8000ms 之间"
                 }
             }
             config

@@ -5,7 +5,10 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.koori.skipad.data.SkipRepository
 import com.koori.skipad.data.model.AppSettings
+import com.koori.skipad.data.model.CapturedTargetInfo
+import com.koori.skipad.data.model.ExactSkipRule
 import com.koori.skipad.data.model.InstalledAppInfo
+import com.koori.skipad.data.model.RomVendorGuide
 import com.koori.skipad.data.model.RulesConfig
 import com.koori.skipad.data.model.SkipLogEntry
 import com.koori.skipad.data.model.SkipStats
@@ -26,7 +29,8 @@ data class SystemStatusUiState(
     val isAccessibilityEnabled: Boolean = false,
     val isServiceConnected: Boolean = false,
     val isBatteryOptimizationIgnored: Boolean = false,
-    val isAndroid13OrHigher: Boolean = SystemGuideHelper.isAndroid13OrHigher()
+    val isAndroid13OrHigher: Boolean = SystemGuideHelper.isAndroid13OrHigher(),
+    val romVendorGuide: RomVendorGuide = SystemGuideHelper.detectRomVendorGuide()
 )
 
 data class MainUiState(
@@ -37,7 +41,9 @@ data class MainUiState(
     val rulesConfig: RulesConfig = RulesConfig(),
     val rulesRawJson: String = "",
     val installedApps: List<InstalledAppInfo> = emptyList(),
-    val isLoadingApps: Boolean = false
+    val isLoadingApps: Boolean = false,
+    val isInspectorOverlayOpen: Boolean = false,
+    val lastCapturedTarget: CapturedTargetInfo? = null
 )
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -49,7 +55,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _installedApps = MutableStateFlow<List<InstalledAppInfo>>(emptyList())
     private val _isLoadingApps = MutableStateFlow(false)
 
-    private val _snackbarMessages = MutableSharedFlow<String>(extraBufferCapacity = 4)
+    private val _snackbarMessages = MutableSharedFlow<String>(extraBufferCapacity = 6)
     val snackbarMessages: SharedFlow<String> = _snackbarMessages.asSharedFlow()
 
     private val coreDataFlow = combine(
@@ -62,17 +68,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         CoreDataBundle(settings, stats, logs, rulesConfig, rulesJson)
     }
 
+    private val serviceOverlayFlow = combine(
+        AdSkipAccessibilityService.isRunning,
+        AdSkipAccessibilityService.isInspectorOverlayOpen,
+        AdSkipAccessibilityService.lastCapturedTarget
+    ) { running, overlayOpen, lastCaptured ->
+        ServiceOverlayBundle(running, overlayOpen, lastCaptured)
+    }
+
     val uiState: StateFlow<MainUiState> = combine(
         _systemStatus,
-        AdSkipAccessibilityService.isRunning,
+        serviceOverlayFlow,
         coreDataFlow,
         _installedApps,
         _isLoadingApps
-    ) { sys, serviceConnected, core, apps, loadingApps ->
+    ) { sys, svc, core, apps, loadingApps ->
         MainUiState(
             systemStatus = sys.copy(
-                isServiceConnected = serviceConnected,
-                isAccessibilityEnabled = sys.isAccessibilityEnabled || serviceConnected
+                isServiceConnected = svc.isRunning,
+                isAccessibilityEnabled = sys.isAccessibilityEnabled || svc.isRunning
             ),
             settings = core.settings,
             stats = core.stats,
@@ -80,7 +94,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             rulesConfig = core.rulesConfig,
             rulesRawJson = core.rulesJson,
             installedApps = apps,
-            isLoadingApps = loadingApps
+            isLoadingApps = loadingApps,
+            isInspectorOverlayOpen = svc.isInspectorOverlayOpen,
+            lastCapturedTarget = svc.lastCapturedTarget
         )
     }.stateIn(
         scope = viewModelScope,
@@ -90,6 +106,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         refreshInstalledApps()
+    }
+
+    fun emitMessage(message: String) {
+        _snackbarMessages.tryEmit(message)
     }
 
     fun refreshSystemStatus() {
@@ -102,6 +122,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _isLoadingApps.value = true
             _installedApps.value = SystemGuideHelper.loadLaunchableApps(appContext)
             _isLoadingApps.value = false
+        }
+    }
+
+    fun toggleInspectorOverlay() {
+        if (!AdSkipAccessibilityService.isRunning.value) {
+            _snackbarMessages.tryEmit("请先在系统设置中开启「喵跳跳」无障碍服务，再启动悬浮抓点器")
+            return
+        }
+        val ok = AdSkipAccessibilityService.toggleInspectorOverlay()
+        if (!ok) {
+            _snackbarMessages.tryEmit("无障碍服务尚未就绪，请稍候重试")
         }
     }
 
@@ -118,9 +149,48 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun setDetectionWindowMs(windowMs: Long) {
+        viewModelScope.launch {
+            repository.setDetectionWindowMs(windowMs)
+        }
+    }
+
+    fun setHotResumeDetectionEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.setHotResumeDetectionEnabled(enabled)
+        }
+    }
+
+    fun setShowToastOnSkip(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.setShowToastOnSkip(enabled)
+        }
+    }
+
+    fun setElderModeEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.setElderModeEnabled(enabled)
+            _snackbarMessages.tryEmit(if (enabled) "已切换为长辈大字引导模式" else "已切回标准模式")
+        }
+    }
+
     fun toggleRuleEnabled(ruleId: String, enabled: Boolean) {
         viewModelScope.launch {
             repository.toggleRuleEnabled(ruleId, enabled)
+        }
+    }
+
+    fun upsertExactRule(rule: ExactSkipRule) {
+        viewModelScope.launch {
+            repository.upsertExactRule(rule)
+            _snackbarMessages.tryEmit("已保存精准规则：${rule.name}")
+        }
+    }
+
+    fun deleteRule(ruleId: String, ruleName: String) {
+        viewModelScope.launch {
+            repository.deleteRule(ruleId)
+            _snackbarMessages.tryEmit("已删除规则：$ruleName")
         }
     }
 
@@ -129,6 +199,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val result = repository.saveCustomRulesJson(rawJson)
             if (result.isSuccess) {
                 _snackbarMessages.tryEmit("JSON 规则已校验并保存")
+            }
+            onResult(result)
+        }
+    }
+
+    fun importRulesJson(
+        rawJson: String,
+        overwrite: Boolean,
+        onResult: (Result<Int>) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val result = repository.importRulesJson(rawJson, overwrite)
+            if (result.isSuccess) {
+                val count = result.getOrDefault(0)
+                val action = if (overwrite) "覆盖导入" else "合并导入"
+                _snackbarMessages.tryEmit("已${action} $count 条精准规则")
+            } else {
+                _snackbarMessages.tryEmit(
+                    "导入失败：${result.exceptionOrNull()?.message ?: "JSON 格式有误"}"
+                )
             }
             onResult(result)
         }
@@ -170,7 +260,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             isAccessibilityEnabled = SystemGuideHelper.isAccessibilityServiceEnabled(appContext),
             isServiceConnected = AdSkipAccessibilityService.isRunning.value,
             isBatteryOptimizationIgnored = SystemGuideHelper.isIgnoringBatteryOptimizations(appContext),
-            isAndroid13OrHigher = SystemGuideHelper.isAndroid13OrHigher()
+            isAndroid13OrHigher = SystemGuideHelper.isAndroid13OrHigher(),
+            romVendorGuide = SystemGuideHelper.detectRomVendorGuide()
         )
     }
 
@@ -180,5 +271,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val logs: List<SkipLogEntry>,
         val rulesConfig: RulesConfig,
         val rulesJson: String
+    )
+
+    private data class ServiceOverlayBundle(
+        val isRunning: Boolean,
+        val isInspectorOverlayOpen: Boolean,
+        val lastCapturedTarget: CapturedTargetInfo?
     )
 }

@@ -15,19 +15,27 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Block
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SuggestionChip
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
@@ -44,22 +52,37 @@ import java.util.Locale
 fun LogsScreen(
     state: MainUiState,
     onAddPackageToWhitelist: (String, String) -> Unit,
+    onCopyPackageName: (String) -> Unit,
     onClearLogs: () -> Unit
 ) {
     val dateFormatter = remember {
         SimpleDateFormat("MM-dd HH:mm:ss", Locale.getDefault())
+    }
+    var searchQuery by remember { mutableStateOf("") }
+    val filteredLogs = remember(state.logs, searchQuery) {
+        val q = searchQuery.trim().lowercase()
+        if (q.isEmpty()) {
+            state.logs
+        } else {
+            state.logs.filter { log ->
+                log.appName.lowercase().contains(q) ||
+                    log.packageName.lowercase().contains(q) ||
+                    log.matchedText.lowercase().contains(q) ||
+                    log.ruleName.lowercase().contains(q)
+            }
+        }
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 10.dp),
+                .padding(horizontal = 16.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Text(
-                text = "最近跳过记录（最多保留 100 条）",
+                text = "最近跳过记录（${filteredLogs.size}/${state.logs.size} 条）",
                 style = MaterialTheme.typography.labelLarge,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -76,7 +99,27 @@ fun LogsScreen(
             }
         }
 
-        if (state.logs.isEmpty()) {
+        if (state.logs.isNotEmpty()) {
+            OutlinedTextField(
+                value = searchQuery,
+                onValueChange = { searchQuery = it },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp),
+                singleLine = true,
+                placeholder = { Text("按应用名、包名或命中文本筛选") },
+                leadingIcon = { Icon(imageVector = Icons.Rounded.Search, contentDescription = null) },
+                trailingIcon = {
+                    if (searchQuery.isNotEmpty()) {
+                        IconButton(onClick = { searchQuery = "" }) {
+                            Icon(imageVector = Icons.Rounded.Close, contentDescription = "清除筛选")
+                        }
+                    }
+                }
+            )
+        }
+
+        if (filteredLogs.isEmpty()) {
             Column(
                 modifier = Modifier
                     .fillMaxSize()
@@ -92,13 +135,17 @@ fun LogsScreen(
                 )
                 Spacer(modifier = Modifier.height(12.dp))
                 Text(
-                    text = "暂无跳过记录",
+                    text = if (state.logs.isEmpty()) "暂无跳过记录" else "没有匹配的日志记录",
                     style = MaterialTheme.typography.titleMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = "开启无障碍服务后，每次成功跳过开屏广告都会记录在这里。",
+                    text = if (state.logs.isEmpty()) {
+                        "开启无障碍服务后，每次成功跳过开屏广告都会记录在这里。"
+                    } else {
+                        "换个关键词试试，或清空筛选条件。"
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -109,12 +156,13 @@ fun LogsScreen(
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                items(state.logs, key = { it.id }) { log ->
+                items(filteredLogs, key = { it.id }) { log ->
                     val isWhitelisted = log.packageName in state.settings.whitelistPackages
                     SkipLogCard(
                         entry = log,
                         formattedTime = dateFormatter.format(Date(log.timestampMs)),
                         isWhitelisted = isWhitelisted,
+                        onCopyPackageName = { onCopyPackageName(log.packageName) },
                         onAddToWhitelist = {
                             onAddPackageToWhitelist(log.packageName, log.appName)
                         }
@@ -130,6 +178,7 @@ private fun SkipLogCard(
     entry: SkipLogEntry,
     formattedTime: String,
     isWhitelisted: Boolean,
+    onCopyPackageName: () -> Unit,
     onAddToWhitelist: () -> Unit
 ) {
     val matchTypeLabel = when (entry.matchType) {
@@ -161,14 +210,26 @@ private fun SkipLogCard(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
-                Text(
-                    text = formattedTime,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = formattedTime,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    IconButton(
+                        onClick = onCopyPackageName,
+                        modifier = Modifier.size(32.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ContentCopy,
+                            contentDescription = "复制包名",
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
             }
 
-            Spacer(modifier = Modifier.height(8.dp))
+            Spacer(modifier = Modifier.height(6.dp))
 
             Text(
                 text = "命中内容：「${entry.matchedText}」 · ${entry.ruleName}",

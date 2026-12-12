@@ -12,6 +12,8 @@ import android.graphics.Point
 import android.graphics.Rect
 import android.hardware.display.DisplayManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import android.view.Display
@@ -20,13 +22,16 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import android.view.inputmethod.InputMethodManager
+import android.widget.Toast
 import androidx.core.content.ContextCompat
 import com.koori.skipad.data.SkipRepository
 import com.koori.skipad.data.model.AppSettings
+import com.koori.skipad.data.model.CapturedTargetInfo
 import com.koori.skipad.data.model.ExactSkipRule
 import com.koori.skipad.data.model.SkipActionChannel
 import com.koori.skipad.data.model.SkipLogEntry
 import com.koori.skipad.engine.AdRuleMatcher
+import com.koori.skipad.engine.RuleInspectorEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -35,6 +40,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import java.lang.ref.WeakReference
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
@@ -42,6 +49,7 @@ class AdSkipAccessibilityService : AccessibilityService() {
 
     private lateinit var repository: SkipRepository
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val sessionGuard = WindowSessionGuard(clock = { SystemClock.uptimeMillis() })
 
     @Volatile
@@ -58,12 +66,14 @@ class AdSkipAccessibilityService : AccessibilityService() {
 
     private val appNameCache = ConcurrentHashMap<String, String>()
     private var isScreenReceiverRegistered = false
+    private var overlayInspector: OverlayInspectorController? = null
 
     private val screenStateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             val action = intent?.action ?: return
-            if (action == Intent.ACTION_SCREEN_OFF || action == Intent.ACTION_USER_PRESENT) {
-                // 息屏或解锁后重置会话，确保回到 B站 等前台 App 弹出热启动广告时重新开启 4500ms 检测窗
+            if (cachedSettings.hotResumeDetectionEnabled &&
+                (action == Intent.ACTION_SCREEN_OFF || action == Intent.ACTION_USER_PRESENT)
+            ) {
                 sessionGuard.reset()
             }
         }
@@ -72,7 +82,9 @@ class AdSkipAccessibilityService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         repository = SkipRepository.getInstance(applicationContext)
+        activeServiceRef = WeakReference(this)
         _isRunning.value = true
+        _isInspectorOverlayOpen.value = false
         sessionGuard.reset()
         refreshSystemExemptPackages()
         registerScreenStateReceiver()
@@ -96,6 +108,9 @@ class AdSkipAccessibilityService : AccessibilityService() {
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
 
+        // 悬浮抓点器开启期间自动挂起跳过，方便用户从容拖动准星对准按钮
+        if (_isInspectorOverlayOpen.value) return
+
         val settings = cachedSettings
         if (!settings.serviceEnabledByUser) return
 
@@ -116,12 +131,12 @@ class AdSkipAccessibilityService : AccessibilityService() {
                 packageName = pkg,
                 isExempt = exempt,
                 windowDurationMs = settings.detectionWindowMs,
-                windowClassName = event.className?.toString()
+                windowClassName = event.className?.toString(),
+                allowHotResume = settings.hotResumeDetectionEnabled
             )
             if (exempt) return
         } else {
             if (exempt) {
-                // 若当前真实前台窗口确已切到桌面/白名单/锁屏，清空旧会话，防止切回原 App 时漏掉热启动广告
                 val activeRootPkg = rootInActiveWindow?.packageName?.toString()
                 if (activeRootPkg == pkg) {
                     sessionGuard.onExemptForegroundConfirmed()
@@ -131,7 +146,8 @@ class AdSkipAccessibilityService : AccessibilityService() {
             sessionGuard.ensureSessionOnContentChanged(
                 packageName = pkg,
                 isExempt = false,
-                windowDurationMs = settings.detectionWindowMs
+                windowDurationMs = settings.detectionWindowMs,
+                allowHotResume = settings.hotResumeDetectionEnabled
             )
         }
 
@@ -187,11 +203,162 @@ class AdSkipAccessibilityService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        mainHandler.post {
+            overlayInspector?.hide(notifyClosed = false)
+            overlayInspector = null
+        }
+        _isInspectorOverlayOpen.value = false
         _isRunning.value = false
+        if (activeServiceRef?.get() === this) {
+            activeServiceRef = null
+        }
         sessionGuard.reset()
         unregisterScreenStateReceiver()
         serviceScope.cancel()
         super.onDestroy()
+    }
+
+    private fun toggleInspectorOverlayOnMain() {
+        mainHandler.post {
+            val current = overlayInspector
+            if (current != null && current.isShowing) {
+                current.hide(notifyClosed = true)
+                return@post
+            }
+            val (screenW, screenH) = resolveRealScreenSize(emptyList())
+            val controller = OverlayInspectorController(
+                context = this,
+                onCaptureRequested = { x, y, forceCoordOnly ->
+                    handleOverlayCapture(x, y, forceCoordOnly)
+                },
+                onClosed = {
+                    overlayInspector = null
+                    _isInspectorOverlayOpen.value = false
+                    sessionGuard.reset()
+                }
+            )
+            val shown = controller.show(screenW, screenH)
+            if (shown) {
+                overlayInspector = controller
+                _isInspectorOverlayOpen.value = true
+                showToast("悬浮抓点器已开启：拖动红圈到跳过按钮上点击抓点")
+            } else {
+                _isInspectorOverlayOpen.value = false
+                showToast("悬浮抓点器启动失败，请确认无障碍服务已正常运行")
+            }
+        }
+    }
+
+    private fun closeInspectorOverlayOnMain() {
+        mainHandler.post {
+            overlayInspector?.hide(notifyClosed = true)
+        }
+    }
+
+    private fun handleOverlayCapture(
+        screenX: Int,
+        screenY: Int,
+        forceCoordinateOnly: Boolean
+    ) {
+        val candidateRoots = collectInspectableRoots()
+        if (candidateRoots.isEmpty()) {
+            overlayInspector?.updateStatusHint("⚠️ 请先切到目标 App 的广告页再点抓点")
+            showToast("请先切到目标 App 页面后再抓点")
+            return
+        }
+
+        val (screenW, screenH) = resolveRealScreenSize(candidateRoots)
+        val snapshot = RuleInspectorEngine.findBestNodeAtPoint(candidateRoots, screenX, screenY)
+        val targetPkg = snapshot?.packageName?.takeIf { it.isNotBlank() }
+            ?: candidateRoots.first().first.takeIf { it.isNotBlank() }
+
+        if (targetPkg.isNullOrBlank()) {
+            overlayInspector?.updateStatusHint("⚠️ 未识别到前景应用包名，请重试")
+            showToast("未识别到前景应用包名")
+            return
+        }
+
+        val appName = resolveAppName(targetPkg)
+        val now = System.currentTimeMillis()
+        val rule = RuleInspectorEngine.buildCapturedRule(
+            packageName = targetPkg,
+            appName = appName,
+            viewId = snapshot?.viewId,
+            text = snapshot?.text,
+            x = screenX.toFloat(),
+            y = screenY.toFloat(),
+            screenWidth = screenW,
+            screenHeight = screenH,
+            forceCoordinateOnly = forceCoordinateOnly,
+            timestampMs = now
+        )
+
+        val xRatio = RuleInspectorEngine.roundToThreeDecimals(
+            (screenX.toFloat() / screenW.coerceAtLeast(1)).coerceIn(0.005f, 0.995f)
+        )
+        val yRatio = RuleInspectorEngine.roundToThreeDecimals(
+            (screenY.toFloat() / screenH.coerceAtLeast(1)).coerceIn(0.005f, 0.995f)
+        )
+
+        serviceScope.launch(Dispatchers.IO) {
+            repository.upsertExactRule(rule)
+        }
+
+        _lastCapturedTarget.value = CapturedTargetInfo(
+            packageName = targetPkg,
+            appName = appName,
+            viewId = rule.viewIds.firstOrNull(),
+            text = rule.texts.firstOrNull(),
+            xRatio = xRatio,
+            yRatio = yRatio,
+            ruleId = rule.id,
+            capturedAtMs = now
+        )
+
+        val summary = when {
+            rule.viewIds.isNotEmpty() -> "viewId: ${rule.viewIds.first().substringAfter(":id/")}"
+            rule.texts.isNotEmpty() -> "文本: ${rule.texts.first()}"
+            else -> "坐标(${String.format(Locale.US, "%.3f", xRatio)}, ${String.format(Locale.US, "%.3f", yRatio)})"
+        }
+        overlayInspector?.updateStatusHint("✅ 已保存 $appName · $summary")
+        showToast("已保存精准规则：$appName（$summary）")
+    }
+
+    /**
+     * 抓点器专用窗口收集：排除自身应用、系统桌面、输入法与 SystemUI，避免误抓自己或系统栏。
+     */
+    private fun collectInspectableRoots(): List<Pair<String, AccessibilityNodeInfo>> {
+        val result = ArrayList<Pair<String, AccessibilityNodeInfo>>(3)
+        val seenWindowIds = HashSet<Int>()
+
+        fun isSystemOrSelf(pkg: String): Boolean {
+            if (pkg.isBlank()) return true
+            if (pkg == applicationContext.packageName) return true
+            if (pkg in BUILTIN_SYSTEM_EXEMPT_PACKAGES) return true
+            if (pkg in launcherPackages) return true
+            if (pkg in imePackages) return true
+            return false
+        }
+
+        rootInActiveWindow?.let { activeRoot ->
+            val pkg = activeRoot.packageName?.toString().orEmpty()
+            if (!isSystemOrSelf(pkg)) {
+                seenWindowIds.add(activeRoot.windowId)
+                result.add(pkg to activeRoot)
+            }
+        }
+
+        val allWindows = runCatching { windows }.getOrNull().orEmpty()
+        for (window in allWindows) {
+            if (window.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
+            if (window.id in seenWindowIds) continue
+            val root = runCatching { window.root }.getOrNull() ?: continue
+            val pkg = root.packageName?.toString().orEmpty()
+            if (isSystemOrSelf(pkg)) continue
+            seenWindowIds.add(window.id)
+            result.add(pkg to root)
+        }
+        return result
     }
 
     /**
@@ -247,11 +414,6 @@ class AdSkipAccessibilityService : AccessibilityService() {
         return width to height
     }
 
-    /**
-     * 收集当前屏幕可见的应用窗口根节点：
-     * 1. 优先扫描 rootInActiveWindow；
-     * 2. 补充扫描其他 TYPE_APPLICATION 窗口（覆盖第三方广告 SDK 的 Dialog / PopupWindow / 浮层开屏）。
-     */
     private fun collectCandidateRoots(settings: AppSettings): List<Pair<String, AccessibilityNodeInfo>> {
         val result = ArrayList<Pair<String, AccessibilityNodeInfo>>(3)
         val seenWindowIds = HashSet<Int>()
@@ -288,7 +450,6 @@ class AdSkipAccessibilityService : AccessibilityService() {
         when (matchResult) {
             is AdRuleMatcher.MatchResult.NodeTarget -> {
                 if (!forceGestureOnly) {
-                    // 通道 1: 节点 / 父节点 ACTION_CLICK
                     val clickChannel = tryNodeOrParentClick(
                         node = matchResult.node,
                         screenWidth = screenWidth,
@@ -301,7 +462,6 @@ class AdSkipAccessibilityService : AccessibilityService() {
                     }
                 }
 
-                // 通道 2: dispatchGesture 坐标手势点击（ACTION_CLICK 不可用 / 广告 SDK 优先手势 / 二次补刀）
                 val targetX = matchResult.bounds.exactCenterX()
                 val targetY = matchResult.bounds.exactCenterY()
                 dispatchTapGesture(
@@ -342,7 +502,6 @@ class AdSkipAccessibilityService : AccessibilityService() {
         screenWidth: Int,
         screenHeight: Int
     ): SkipActionChannel? {
-        // 1. 尝试节点自身点击
         if (node.isClickable && runCatching {
                 node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
             }.getOrDefault(false)
@@ -350,7 +509,6 @@ class AdSkipAccessibilityService : AccessibilityService() {
             return SkipActionChannel.NODE_ACTION_CLICK
         }
 
-        // 2. 向上回溯最多 3 层父节点，同时限制父容器尺寸防止回溯到全屏广告布局
         var currentParent = node.parent
         var depth = 0
         while (currentParent != null && depth < MAX_PARENT_CLIMB_DEPTH) {
@@ -431,6 +589,17 @@ class AdSkipAccessibilityService : AccessibilityService() {
         )
         serviceScope.launch(Dispatchers.IO) {
             repository.recordSkip(entry)
+        }
+        if (cachedSettings.showToastOnSkip) {
+            showToast("喵跳跳已跳过：$appName")
+        }
+    }
+
+    private fun showToast(message: String) {
+        mainHandler.post {
+            runCatching {
+                Toast.makeText(applicationContext, message, Toast.LENGTH_SHORT).show()
+            }
         }
     }
 
@@ -517,10 +686,29 @@ class AdSkipAccessibilityService : AccessibilityService() {
             "com.android.packageinstaller",
             "com.google.android.packageinstaller",
             "com.android.permissioncontroller",
-            "com.android.permissioncontroller"
+            "com.google.android.permissioncontroller"
         )
+
+        @Volatile
+        private var activeServiceRef: WeakReference<AdSkipAccessibilityService>? = null
 
         private val _isRunning = MutableStateFlow(false)
         val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
+
+        private val _isInspectorOverlayOpen = MutableStateFlow(false)
+        val isInspectorOverlayOpen: StateFlow<Boolean> = _isInspectorOverlayOpen.asStateFlow()
+
+        private val _lastCapturedTarget = MutableStateFlow<CapturedTargetInfo?>(null)
+        val lastCapturedTarget: StateFlow<CapturedTargetInfo?> = _lastCapturedTarget.asStateFlow()
+
+        fun toggleInspectorOverlay(): Boolean {
+            val service = activeServiceRef?.get() ?: return false
+            service.toggleInspectorOverlayOnMain()
+            return true
+        }
+
+        fun closeInspectorOverlay() {
+            activeServiceRef?.get()?.closeInspectorOverlayOnMain()
+        }
     }
 }

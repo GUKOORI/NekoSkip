@@ -12,6 +12,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.koori.skipad.data.model.AppSettings
+import com.koori.skipad.data.model.ExactSkipRule
 import com.koori.skipad.data.model.RulesConfig
 import com.koori.skipad.data.model.SkipLogEntry
 import com.koori.skipad.data.model.SkipStats
@@ -39,6 +40,9 @@ class SkipRepository private constructor(private val appContext: Context) {
         val GENERIC_KEYWORD_ENABLED = booleanPreferencesKey("generic_keyword_enabled")
         val DETECTION_WINDOW_MS = longPreferencesKey("detection_window_ms")
         val WHITELIST_PACKAGES = stringSetPreferencesKey("whitelist_packages")
+        val HOT_RESUME_DETECTION_ENABLED = booleanPreferencesKey("hot_resume_detection_enabled")
+        val SHOW_TOAST_ON_SKIP = booleanPreferencesKey("show_toast_on_skip")
+        val ELDER_MODE_ENABLED = booleanPreferencesKey("elder_mode_enabled")
         val TOTAL_SKIP_COUNT = intPreferencesKey("total_skip_count")
         val TODAY_SKIP_COUNT = intPreferencesKey("today_skip_count")
         val LAST_SKIP_DATE = stringPreferencesKey("last_skip_date")
@@ -59,8 +63,11 @@ class SkipRepository private constructor(private val appContext: Context) {
             serviceEnabledByUser = prefs[Keys.SERVICE_ENABLED_BY_USER] ?: true,
             genericKeywordEnabled = prefs[Keys.GENERIC_KEYWORD_ENABLED] ?: true,
             detectionWindowMs = (prefs[Keys.DETECTION_WINDOW_MS] ?: DEFAULT_WINDOW_MS)
-                .coerceIn(1500L, 8000L),
-            whitelistPackages = prefs[Keys.WHITELIST_PACKAGES] ?: emptySet()
+                .coerceIn(MIN_WINDOW_MS, MAX_WINDOW_MS),
+            whitelistPackages = prefs[Keys.WHITELIST_PACKAGES] ?: emptySet(),
+            hotResumeDetectionEnabled = prefs[Keys.HOT_RESUME_DETECTION_ENABLED] ?: true,
+            showToastOnSkip = prefs[Keys.SHOW_TOAST_ON_SKIP] ?: false,
+            elderModeEnabled = prefs[Keys.ELDER_MODE_ENABLED] ?: false
         )
     }
 
@@ -109,6 +116,23 @@ class SkipRepository private constructor(private val appContext: Context) {
         dataStore.edit { it[Keys.GENERIC_KEYWORD_ENABLED] = enabled }
     }
 
+    suspend fun setDetectionWindowMs(windowMs: Long) {
+        val clamped = windowMs.coerceIn(MIN_WINDOW_MS, MAX_WINDOW_MS)
+        dataStore.edit { it[Keys.DETECTION_WINDOW_MS] = clamped }
+    }
+
+    suspend fun setHotResumeDetectionEnabled(enabled: Boolean) {
+        dataStore.edit { it[Keys.HOT_RESUME_DETECTION_ENABLED] = enabled }
+    }
+
+    suspend fun setShowToastOnSkip(enabled: Boolean) {
+        dataStore.edit { it[Keys.SHOW_TOAST_ON_SKIP] = enabled }
+    }
+
+    suspend fun setElderModeEnabled(enabled: Boolean) {
+        dataStore.edit { it[Keys.ELDER_MODE_ENABLED] = enabled }
+    }
+
     suspend fun addToWhitelist(packageName: String) {
         val cleaned = packageName.trim()
         if (cleaned.isEmpty()) return
@@ -134,6 +158,53 @@ class SkipRepository private constructor(private val appContext: Context) {
             dataStore.edit { it[Keys.RULES_JSON] = formatted }
         }
         return parsed
+    }
+
+    /**
+     * 导入 JSON 规则：支持合并模式（按 id 更新或插入最前）或完全覆盖模式。
+     */
+    suspend fun importRulesJson(rawJson: String, overwrite: Boolean): Result<Int> {
+        val parsed = DefaultRulesProvider.parseAndValidate(rawJson)
+        if (parsed.isFailure) {
+            return Result.failure(parsed.exceptionOrNull()!!)
+        }
+        val incoming = parsed.getOrThrow()
+        val finalConfig = if (overwrite) {
+            incoming.copy(updatedAt = todayDateString())
+        } else {
+            val current = rulesConfigFlow.first()
+            val incomingIds = incoming.rules.map { it.id }.toSet()
+            val keptExisting = current.rules.filterNot { it.id in incomingIds }
+            current.copy(
+                version = maxOf(current.version, incoming.version),
+                updatedAt = todayDateString(),
+                rules = incoming.rules + keptExisting
+            )
+        }
+        val formatted = DefaultRulesProvider.encodePretty(finalConfig)
+        dataStore.edit { it[Keys.RULES_JSON] = formatted }
+        return Result.success(incoming.rules.size)
+    }
+
+    suspend fun upsertExactRule(rule: ExactSkipRule) {
+        val current = rulesConfigFlow.first()
+        val remaining = current.rules.filterNot { it.id == rule.id }
+        val updated = current.copy(
+            updatedAt = todayDateString(),
+            rules = listOf(rule) + remaining
+        )
+        val formatted = DefaultRulesProvider.encodePretty(updated)
+        dataStore.edit { it[Keys.RULES_JSON] = formatted }
+    }
+
+    suspend fun deleteRule(ruleId: String) {
+        val current = rulesConfigFlow.first()
+        val updated = current.copy(
+            updatedAt = todayDateString(),
+            rules = current.rules.filterNot { it.id == ruleId }
+        )
+        val formatted = DefaultRulesProvider.encodePretty(updated)
+        dataStore.edit { it[Keys.RULES_JSON] = formatted }
     }
 
     suspend fun toggleRuleEnabled(ruleId: String, enabled: Boolean) {
@@ -184,6 +255,8 @@ class SkipRepository private constructor(private val appContext: Context) {
 
     companion object {
         const val DEFAULT_WINDOW_MS = 4500L
+        const val MIN_WINDOW_MS = 2000L
+        const val MAX_WINDOW_MS = 8000L
         private const val MAX_LOG_ENTRIES = 100
 
         @Volatile

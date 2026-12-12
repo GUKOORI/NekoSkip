@@ -62,10 +62,30 @@ data class AppSettings(
     val serviceEnabledByUser: Boolean = true,
     val genericKeywordEnabled: Boolean = true,
     val detectionWindowMs: Long = 4500L,
-    val whitelistPackages: Set<String> = emptySet()
+    val whitelistPackages: Set<String> = emptySet(),
+    val hotResumeDetectionEnabled: Boolean = true,
+    val showToastOnSkip: Boolean = false,
+    val elderModeEnabled: Boolean = false
 )
 
 data class InstalledAppInfo(
     val packageName: String,
     val appName: String
+)
+
+data class CapturedTargetInfo(
+    val packageName: String,
+    val appName: String,
+    val viewId: String?,
+    val text: String?,
+    val xRatio: Float,
+    val yRatio: Float,
+    val ruleId: String,
+    val capturedAtMs: Long
+)
+
+data class RomVendorGuide(
+    val vendorName: String,
+    val accessibilityPathHint: String,
+    val keepAliveHint: String
 )

@@ -91,6 +91,25 @@ class WindowSessionGuardTest {
     }
 
     @Test
+    fun disablesHotResumeReopenWhenSettingTurnedOff() {
+        var now = 20_000L
+        val guard = WindowSessionGuard(clock = { now })
+
+        val first = guard.onWindowStateChanged("tv.danmaku.bili", isExempt = false, allowHotResume = false)!!
+        assertTrue(guard.tryBeginTrigger(first))
+        guard.markGestureClickCompleted(first)
+
+        now += 15_000L
+        val blockedSplash = guard.onWindowStateChanged(
+            packageName = "tv.danmaku.bili",
+            isExempt = false,
+            windowClassName = "HotSplashActivity",
+            allowHotResume = false
+        )
+        assertNull(blockedSplash)
+    }
+
+    @Test
     fun exemptForegroundConfirmedClearsSessionForCleanReentry() {
         var now = 1_000L
         val guard = WindowSessionGuard(clock = { now })
