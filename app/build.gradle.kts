@@ -5,15 +5,17 @@ plugins {
     alias(libs.plugins.kotlin.serialization)
 }
 
-val releaseKeystorePath = System.getenv("NEKOSKIP_KEYSTORE_PATH")
-val releaseKeystorePassword = System.getenv("NEKOSKIP_KEYSTORE_PASSWORD")
-val releaseKeyAlias = System.getenv("NEKOSKIP_KEY_ALIAS")
-val releaseKeyPassword = System.getenv("NEKOSKIP_KEY_PASSWORD")
-val hasReleaseSigning = !releaseKeystorePath.isNullOrBlank() &&
-    java.io.File(releaseKeystorePath).exists() &&
-    !releaseKeystorePassword.isNullOrBlank() &&
-    !releaseKeyAlias.isNullOrBlank() &&
-    !releaseKeyPassword.isNullOrBlank()
+val releaseKeystoreFile = System.getenv("NEKOSKIP_KEYSTORE_PATH")
+    ?.takeIf { it.isNotBlank() }
+    ?.let { java.io.File(it) }
+    ?.takeIf { it.exists() }
+val releaseKeystorePassword = System.getenv("NEKOSKIP_KEYSTORE_PASSWORD").orEmpty()
+val releaseKeyAlias = System.getenv("NEKOSKIP_KEY_ALIAS").orEmpty()
+val releaseKeyPassword = System.getenv("NEKOSKIP_KEY_PASSWORD").orEmpty()
+val hasReleaseSigning = releaseKeystoreFile != null &&
+    releaseKeystorePassword.isNotBlank() &&
+    releaseKeyAlias.isNotBlank() &&
+    releaseKeyPassword.isNotBlank()
 
 android {
     namespace = "com.koori.skipad"
@@ -33,9 +35,10 @@ android {
     }
 
     signingConfigs {
-        if (hasReleaseSigning) {
+        val ksFile = releaseKeystoreFile
+        if (hasReleaseSigning && ksFile != null) {
             create("stableRelease") {
-                storeFile = java.io.File(releaseKeystorePath!!)
+                storeFile = ksFile
                 storePassword = releaseKeystorePassword
                 keyAlias = releaseKeyAlias
                 keyPassword = releaseKeyPassword

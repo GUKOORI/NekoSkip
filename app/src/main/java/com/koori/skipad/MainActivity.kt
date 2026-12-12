@@ -187,7 +187,9 @@ private fun SkipAdAppRoot(
                     onUpsertExactRule = viewModel::upsertExactRule,
                     onDeleteRule = viewModel::deleteRule,
                     onSaveCustomRulesJson = viewModel::saveCustomRulesJson,
-                    onImportRulesJson = viewModel::importRulesJson,
+                    onImportRulesJson = { raw, overwrite, onResult ->
+                        viewModel.importRulesJson(raw, overwrite, onResult)
+                    },
                     onCopyRulesJson = {
                         val copied = SystemGuideHelper.copyToClipboard(
                             context,
