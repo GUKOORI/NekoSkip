@@ -81,6 +81,19 @@ class AdRuleMatcherTest {
             )
         )
 
+        // 1.5K 高分屏 (1220x2712，如红米机型) 右下角跳过按钮
+        assertTrue(
+            AdRuleMatcher.isValidGenericCandidate(
+                rawText = "跳过 5",
+                width = 240,
+                height = 110,
+                screenWidth = 1220,
+                screenHeight = 2712,
+                isVisible = true,
+                isEditable = false
+            )
+        )
+
         // 宽度超过屏幕 1/3 (360px) -> 拦截防误触
         assertFalse(
             AdRuleMatcher.isValidGenericCandidate(

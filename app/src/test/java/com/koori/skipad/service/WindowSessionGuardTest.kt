@@ -50,11 +50,64 @@ class WindowSessionGuardTest {
         assertTrue(guard.tryBeginTrigger(sessionId))
         guard.markGestureClickCompleted(sessionId)
 
-        // 手势完成后，整个启动周期彻底锁定（即使 App 内部切 Activity 也不解锁）
+        // 手势完成后，整个启动周期彻底锁定（即使 App 内部切普通 Activity 也不解锁）
         now += 1000L
-        assertNull(guard.onWindowStateChanged("com.demo.app", isExempt = false))
+        assertNull(guard.onWindowStateChanged("com.demo.app", isExempt = false, windowClassName = "MainActivity"))
         assertNull(guard.acquireScanPermit("com.demo.app", isExempt = false, ignoreThrottle = true))
         assertFalse(guard.tryBeginTrigger(sessionId))
+    }
+
+    @Test
+    fun hotResumeReopensWindowAfterIdleOrExplicitSplashActivity() {
+        var now = 10_000L
+        val guard = WindowSessionGuard(clock = { now })
+
+        val firstSession = guard.onWindowStateChanged("tv.danmaku.bili", isExempt = false)!!
+        assertTrue(guard.tryBeginTrigger(firstSession))
+        guard.markGestureClickCompleted(firstSession)
+
+        // 连续刷视频（每隔 2 秒有内容事件）不应重开窗口
+        now += 2_000L
+        guard.ensureSessionOnContentChanged("tv.danmaku.bili", isExempt = false)
+        now += 2_000L
+        guard.ensureSessionOnContentChanged("tv.danmaku.bili", isExempt = false)
+        assertNull(guard.acquireScanPermit("tv.danmaku.bili", isExempt = false, ignoreThrottle = true))
+
+        // 场景 A: 切回后直接拉起热启动 SplashActivity（距上次点击已超 3 秒）-> 立即重开窗口
+        val hotSplashSession = guard.onWindowStateChanged(
+            packageName = "tv.danmaku.bili",
+            isExempt = false,
+            windowClassName = "tv.danmaku.bili.ui.splash.HotSplashActivity"
+        )
+        assertNotNull(hotSplashSession)
+        assertTrue(guard.tryBeginTrigger(hotSplashSession!!))
+        guard.markGestureClickCompleted(hotSplashSession)
+
+        // 场景 B: 切出去 12 秒（即便 ROM 吞掉桌面事件）再切回 -> 自动重开窗口
+        now += 12_000L
+        val afterIdleSession = guard.onWindowStateChanged("tv.danmaku.bili", isExempt = false)
+        assertNotNull(afterIdleSession)
+        assertNotNull(guard.acquireScanPermit("tv.danmaku.bili", isExempt = false, ignoreThrottle = true))
+    }
+
+    @Test
+    fun exemptForegroundConfirmedClearsSessionForCleanReentry() {
+        var now = 1_000L
+        val guard = WindowSessionGuard(clock = { now })
+
+        val first = guard.onWindowStateChanged("tv.danmaku.bili", isExempt = false)!!
+        assertTrue(guard.tryBeginTrigger(first))
+        guard.markGestureClickCompleted(first)
+
+        // 切去白名单或桌面且通过 CONTENT_CHANGED 确认前台已切走
+        now += 1_000L
+        guard.onExemptForegroundConfirmed()
+
+        // 切回 B站 立即开启全新窗口
+        now += 500L
+        val second = guard.onWindowStateChanged("tv.danmaku.bili", isExempt = false)
+        assertNotNull(second)
+        assertTrue(guard.tryBeginTrigger(second!!))
     }
 
     @Test
@@ -67,8 +120,10 @@ class WindowSessionGuardTest {
         assertNotNull(permit)
         assertFalse(permit!!.forceGestureOnly)
 
-        // 再次调用不会延长原始 4500ms 窗口
-        now += 4600L
+        // 正常使用期间持续刷新事件不会延长原始 4500ms 窗口
+        now += 2000L
+        guard.ensureSessionOnContentChanged("com.niche.app", isExempt = false)
+        now += 2600L
         guard.ensureSessionOnContentChanged("com.niche.app", isExempt = false)
         assertNull(guard.acquireScanPermit("com.niche.app", isExempt = false, ignoreThrottle = true))
     }

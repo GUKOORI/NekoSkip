@@ -6,16 +6,21 @@ package com.koori.skipad.service
  * 核心策略：
  * 1. 仅在切入新的非白名单 / 非系统桌面 App 时开启 4500ms 检测时间窗；
  * 2. 超时后自动进入休眠状态，避免后台持续扫描耗电或误触应用内正常按钮；
- * 3. 同一启动周期（sessionId）的冷却锁机制：
+ * 3. 支持热启动广告重开窗口（解决 B站等 App 切出去再切回来弹热启动广告漏跳问题）：
+ *    - 息屏/解锁、切到桌面/白名单 App 时清空活跃会话；
+ *    - 同包名下若检测到明显的 Splash/Ad 窗口类名且距上次触发超过 3 秒，强制重开窗口；
+ *    - 同包名下若用户离开该 App（无任何事件）超过 10 秒后重新收到 STATE_CHANGED，视为切回并重开窗口；
+ * 4. 同一启动周期（sessionId）冷却锁：
  *    - 若已执行过 dispatchGesture 真实触摸点击，直接彻底锁定本启动周期；
- *    - 若首次仅执行了 ACTION_CLICK（部分广告 SDK 会返回 true 但吞掉事件），加 650ms 冷却锁；
- *      若 650ms 后广告跳过按钮仍在，允许唯一一次强制手势补刀，补刀后彻底锁定；
- * 4. 高频 CONTENT_CHANGED 事件使用最小扫描间隔节流。
+ *    - 若首次仅执行了 ACTION_CLICK（部分广告 SDK 返回 true 但吞事件），加 650ms 冷却锁，
+ *      若 650ms 后广告跳过按钮仍在，允许唯一一次强制手势补刀，补刀后彻底锁定。
  */
 class WindowSessionGuard(
     private val clock: () -> Long = { System.currentTimeMillis() },
     private val minScanIntervalMs: Long = DEFAULT_MIN_SCAN_INTERVAL_MS,
-    private val nodeClickRetryCooldownMs: Long = DEFAULT_NODE_CLICK_RETRY_COOLDOWN_MS
+    private val nodeClickRetryCooldownMs: Long = DEFAULT_NODE_CLICK_RETRY_COOLDOWN_MS,
+    private val hotResumeIdleThresholdMs: Long = DEFAULT_HOT_RESUME_IDLE_THRESHOLD_MS,
+    private val splashReopenCooldownMs: Long = DEFAULT_SPLASH_REOPEN_COOLDOWN_MS
 ) {
 
     data class ScanPermit(
@@ -30,6 +35,7 @@ class WindowSessionGuard(
         val packageName: String,
         val startedAtMs: Long,
         val expiresAtMs: Long,
+        var lastEventAtMs: Long = startedAtMs,
         var lastScanAtMs: Long = 0L,
         var nodeClickAttempted: Boolean = false,
         var gestureClickAttempted: Boolean = false,
@@ -44,16 +50,17 @@ class WindowSessionGuard(
 
     /**
      * 收到 TYPE_WINDOW_STATE_CHANGED 时调用。
+     * @param windowClassName 当前窗口类名（用于识别热启动弹出的 Splash/Ad Activity）
      * @return 若开启或延续了活跃窗口，返回 sessionId；若豁免/进入休眠，返回 null。
      */
     @Synchronized
     fun onWindowStateChanged(
         packageName: String,
         isExempt: Boolean,
-        windowDurationMs: Long = DEFAULT_DETECTION_WINDOW_MS
+        windowDurationMs: Long = DEFAULT_DETECTION_WINDOW_MS,
+        windowClassName: String? = null
     ): Long? {
         if (packageName.isBlank() || isExempt) {
-            // 回到桌面、切到 SystemUI、输入法或白名单应用时立即关闭检测窗口并休眠
             activeSession = null
             return null
         }
@@ -61,8 +68,26 @@ class WindowSessionGuard(
         val now = clock()
         val current = activeSession
 
-        // 同一 App 内部 Activity 跳转（如 SplashActivity -> MainActivity）不应重置时间窗和冷却锁
         if (current != null && current.packageName == packageName) {
+            val idleSinceLastEvent = now - current.lastEventAtMs
+            val sinceLastTrigger = if (current.lastTriggerAtMs > 0L) {
+                now - current.lastTriggerAtMs
+            } else {
+                Long.MAX_VALUE
+            }
+
+            // 场景 1: 用户切出去较久（如 ROM 吞掉了桌面/白名单切出事件），超过 10s 后切回本 App -> 重开时间窗
+            val isHotResumeAfterIdle = idleSinceLastEvent >= hotResumeIdleThresholdMs
+            // 场景 2: 明确拉起了热启动开屏广告 Activity/Dialog，且距上次点击已过冷却期 -> 重开时间窗
+            val isExplicitHotSplash = isLikelySplashOrAdClass(windowClassName) &&
+                sinceLastTrigger >= splashReopenCooldownMs &&
+                (now > current.expiresAtMs || current.isFullyLocked())
+
+            if (isHotResumeAfterIdle || isExplicitHotSplash) {
+                return openNewSession(packageName, now, windowDurationMs)
+            }
+
+            current.lastEventAtMs = now
             return if (now <= current.expiresAtMs && !current.isFullyLocked()) {
                 current.sessionId
             } else {
@@ -74,8 +99,17 @@ class WindowSessionGuard(
     }
 
     /**
+     * 收到豁免包名（桌面/白名单/锁屏）的内容变更且确认当前前台确已切走时，清空旧会话，
+     * 保证用户切回原 App 时 100% 重新开启检测窗。
+     */
+    @Synchronized
+    fun onExemptForegroundConfirmed() {
+        activeSession = null
+    }
+
+    /**
      * 部分 ROM 在从桌面切换进入 App 时可能先发 CONTENT_CHANGED 而延迟/漏发 STATE_CHANGED。
-     * 仅在当前无活跃会话（刚离开豁免区）时补开时间窗；若已有同包名会话则绝不延长或重置。
+     * 仅在当前无活跃会话或包名变化时补开时间窗；若已有同包名会话则仅刷新 lastEventAtMs，绝不延长窗口。
      */
     @Synchronized
     fun ensureSessionOnContentChanged(
@@ -84,9 +118,17 @@ class WindowSessionGuard(
         windowDurationMs: Long = DEFAULT_DETECTION_WINDOW_MS
     ) {
         if (packageName.isBlank() || isExempt) return
+        val now = clock()
         val current = activeSession
         if (current == null || current.packageName != packageName) {
-            openNewSession(packageName, clock(), windowDurationMs)
+            openNewSession(packageName, now, windowDurationMs)
+        } else {
+            val idleSinceLastEvent = now - current.lastEventAtMs
+            if (idleSinceLastEvent >= hotResumeIdleThresholdMs) {
+                openNewSession(packageName, now, windowDurationMs)
+            } else {
+                current.lastEventAtMs = now
+            }
         }
     }
 
@@ -104,6 +146,8 @@ class WindowSessionGuard(
         if (session.packageName != packageName) return null
 
         val now = clock()
+        session.lastEventAtMs = now
+
         // 时间窗到期 -> 自动休眠
         if (now > session.expiresAtMs) return null
         // 已彻底锁定或有手势正在异步派发
@@ -147,10 +191,6 @@ class WindowSessionGuard(
         return true
     }
 
-    /**
-     * 节点/父节点 ACTION_CLICK 返回 true 后调用：进入 650ms 冷却观察期，
-     * 若广告已被关掉则自然结束，若被广告 SDK 吞掉则 650ms 后允许唯一一次手势补刀。
-     */
     @Synchronized
     fun markNodeClickDispatched(sessionId: Long) {
         val session = activeSession ?: return
@@ -160,9 +200,6 @@ class WindowSessionGuard(
         session.lastTriggerAtMs = clock()
     }
 
-    /**
-     * dispatchGesture 坐标手势点击完成后调用：彻底锁定当前启动周期，防止任何二次点击。
-     */
     @Synchronized
     fun markGestureClickCompleted(sessionId: Long) {
         val session = activeSession ?: return
@@ -172,9 +209,6 @@ class WindowSessionGuard(
         session.lastTriggerAtMs = clock()
     }
 
-    /**
-     * 点击明确失败或被系统取消时释放 in-flight 锁，允许在剩余时间窗内重试。
-     */
     @Synchronized
     fun releaseTriggerOnFailure(sessionId: Long) {
         val session = activeSession ?: return
@@ -204,7 +238,8 @@ class WindowSessionGuard(
             sessionId = nextSessionId++,
             packageName = packageName,
             startedAtMs = now,
-            expiresAtMs = now + windowDurationMs
+            expiresAtMs = now + windowDurationMs,
+            lastEventAtMs = now
         )
         activeSession = session
         return session.sessionId
@@ -214,5 +249,24 @@ class WindowSessionGuard(
         const val DEFAULT_DETECTION_WINDOW_MS = 4500L
         const val DEFAULT_MIN_SCAN_INTERVAL_MS = 100L
         const val DEFAULT_NODE_CLICK_RETRY_COOLDOWN_MS = 650L
+        const val DEFAULT_HOT_RESUME_IDLE_THRESHOLD_MS = 10_000L
+        const val DEFAULT_SPLASH_REOPEN_COOLDOWN_MS = 3_000L
+
+        private val SPLASH_CLASS_TOKENS = listOf(
+            "splash",
+            "hotsplash",
+            "launchad",
+            "welcomead",
+            "adactivity",
+            "advertactivity",
+            "interstitial",
+            "openad"
+        )
+
+        fun isLikelySplashOrAdClass(className: String?): Boolean {
+            if (className.isNullOrBlank()) return false
+            val lower = className.lowercase()
+            return SPLASH_CLASS_TOKENS.any { lower.contains(it) }
+        }
     }
 }

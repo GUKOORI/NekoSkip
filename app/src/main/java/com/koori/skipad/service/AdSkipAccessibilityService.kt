@@ -2,16 +2,25 @@ package com.koori.skipad.service
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.Path
+import android.graphics.Point
 import android.graphics.Rect
+import android.hardware.display.DisplayManager
+import android.os.Build
 import android.os.SystemClock
 import android.util.Log
+import android.view.Display
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import android.view.inputmethod.InputMethodManager
+import androidx.core.content.ContextCompat
 import com.koori.skipad.data.SkipRepository
 import com.koori.skipad.data.model.AppSettings
 import com.koori.skipad.data.model.ExactSkipRule
@@ -48,6 +57,17 @@ class AdSkipAccessibilityService : AccessibilityService() {
     private var imePackages: Set<String> = emptySet()
 
     private val appNameCache = ConcurrentHashMap<String, String>()
+    private var isScreenReceiverRegistered = false
+
+    private val screenStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val action = intent?.action ?: return
+            if (action == Intent.ACTION_SCREEN_OFF || action == Intent.ACTION_USER_PRESENT) {
+                // 息屏或解锁后重置会话，确保回到 B站 等前台 App 弹出热启动广告时重新开启 4500ms 检测窗
+                sessionGuard.reset()
+            }
+        }
+    }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -55,6 +75,7 @@ class AdSkipAccessibilityService : AccessibilityService() {
         _isRunning.value = true
         sessionGuard.reset()
         refreshSystemExemptPackages()
+        registerScreenStateReceiver()
 
         serviceScope.launch {
             repository.settingsFlow.collect { settings ->
@@ -94,11 +115,19 @@ class AdSkipAccessibilityService : AccessibilityService() {
             sessionGuard.onWindowStateChanged(
                 packageName = pkg,
                 isExempt = exempt,
-                windowDurationMs = settings.detectionWindowMs
+                windowDurationMs = settings.detectionWindowMs,
+                windowClassName = event.className?.toString()
             )
             if (exempt) return
         } else {
-            if (exempt) return
+            if (exempt) {
+                // 若当前真实前台窗口确已切到桌面/白名单/锁屏，清空旧会话，防止切回原 App 时漏掉热启动广告
+                val activeRootPkg = rootInActiveWindow?.packageName?.toString()
+                if (activeRootPkg == pkg) {
+                    sessionGuard.onExemptForegroundConfirmed()
+                }
+                return
+            }
             sessionGuard.ensureSessionOnContentChanged(
                 packageName = pkg,
                 isExempt = false,
@@ -115,9 +144,7 @@ class AdSkipAccessibilityService : AccessibilityService() {
         val candidateRoots = collectCandidateRoots(settings)
         if (candidateRoots.isEmpty()) return
 
-        val metrics = resources.displayMetrics
-        val screenWidth = metrics.widthPixels
-        val screenHeight = metrics.heightPixels
+        val (screenWidth, screenHeight) = resolveRealScreenSize(candidateRoots)
 
         var matchResult: AdRuleMatcher.MatchResult? = null
         var matchedPkg = pkg
@@ -162,8 +189,62 @@ class AdSkipAccessibilityService : AccessibilityService() {
     override fun onDestroy() {
         _isRunning.value = false
         sessionGuard.reset()
+        unregisterScreenStateReceiver()
         serviceScope.cancel()
         super.onDestroy()
+    }
+
+    /**
+     * 获取包含状态栏与底部导航栏的真实物理屏幕分辨率：
+     * - API 30+: WindowManager.maximumWindowMetrics.bounds（准确覆盖红米/小米 1.5K 2712px、2K 3200px 等高分屏）
+     * - API 26-29: Display.getRealSize(Point)
+     * - 同时与当前窗口根节点 bounds 取最大值兜底，避免部分 ROM 动态分辨率切换下裁掉右下角跳过按钮。
+     */
+    private fun resolveRealScreenSize(
+        candidateRoots: List<Pair<String, AccessibilityNodeInfo>>
+    ): Pair<Int, Int> {
+        var width = 0
+        var height = 0
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            runCatching {
+                val wm = getSystemService(WindowManager::class.java)
+                val bounds = wm?.maximumWindowMetrics?.bounds
+                if (bounds != null && bounds.width() > 0 && bounds.height() > 0) {
+                    width = bounds.width()
+                    height = bounds.height()
+                }
+            }
+        } else {
+            runCatching {
+                val dm = getSystemService(DisplayManager::class.java)
+                val display = dm?.getDisplay(Display.DEFAULT_DISPLAY)
+                if (display != null) {
+                    val point = Point()
+                    @Suppress("DEPRECATION")
+                    display.getRealSize(point)
+                    if (point.x > 0 && point.y > 0) {
+                        width = point.x
+                        height = point.y
+                    }
+                }
+            }
+        }
+
+        if (width <= 0 || height <= 0) {
+            val metrics = resources.displayMetrics
+            width = metrics.widthPixels
+            height = metrics.heightPixels
+        }
+
+        val rootRect = Rect()
+        for ((_, rootNode) in candidateRoots) {
+            rootNode.getBoundsInScreen(rootRect)
+            if (rootRect.right > width) width = rootRect.right
+            if (rootRect.bottom > height) height = rootRect.bottom
+        }
+
+        return width to height
     }
 
     /**
@@ -362,6 +443,33 @@ class AdSkipAccessibilityService : AccessibilityService() {
         return false
     }
 
+    private fun registerScreenStateReceiver() {
+        if (isScreenReceiverRegistered) return
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_USER_PRESENT)
+        }
+        runCatching {
+            ContextCompat.registerReceiver(
+                this,
+                screenStateReceiver,
+                filter,
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+            isScreenReceiverRegistered = true
+        }.onFailure {
+            Log.w(TAG, "Failed to register screen state receiver", it)
+        }
+    }
+
+    private fun unregisterScreenStateReceiver() {
+        if (!isScreenReceiverRegistered) return
+        runCatching {
+            unregisterReceiver(screenStateReceiver)
+        }
+        isScreenReceiverRegistered = false
+    }
+
     private fun refreshSystemExemptPackages() {
         val pm = packageManager
         val homeIntent = Intent(Intent.ACTION_MAIN).apply {
@@ -409,7 +517,7 @@ class AdSkipAccessibilityService : AccessibilityService() {
             "com.android.packageinstaller",
             "com.google.android.packageinstaller",
             "com.android.permissioncontroller",
-            "com.google.android.permissioncontroller"
+            "com.android.permissioncontroller"
         )
 
         private val _isRunning = MutableStateFlow(false)

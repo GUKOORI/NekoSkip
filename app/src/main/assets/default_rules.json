@@ -8,7 +8,42 @@
       "packageName": "tv.danmaku.bili",
       "viewIds": [
         "tv.danmaku.bili:id/count_down",
-        "tv.danmaku.bili:id/skip_tv"
+        "tv.danmaku.bili:id/skip_tv",
+        "tv.danmaku.bili:id/skip",
+        "tv.danmaku.bili:id/ad_skip",
+        "tv.danmaku.bili:id/tv_skip"
+      ],
+      "texts": [
+        "跳过"
+      ],
+      "relativePoint": null,
+      "delayMs": 0,
+      "enabled": true
+    },
+    {
+      "id": "bili_play_splash",
+      "name": "哔哩哔哩 Play 版开屏跳过（示例）",
+      "packageName": "com.bilibili.app.in",
+      "viewIds": [
+        "com.bilibili.app.in:id/count_down",
+        "com.bilibili.app.in:id/skip_tv",
+        "com.bilibili.app.in:id/skip"
+      ],
+      "texts": [
+        "跳过"
+      ],
+      "relativePoint": null,
+      "delayMs": 0,
+      "enabled": true
+    },
+    {
+      "id": "bili_blue_splash",
+      "name": "哔哩哔哩概念版开屏跳过（示例）",
+      "packageName": "com.bilibili.app.blue",
+      "viewIds": [
+        "com.bilibili.app.blue:id/count_down",
+        "com.bilibili.app.blue:id/skip_tv",
+        "com.bilibili.app.blue:id/skip"
       ],
       "texts": [
         "跳过"
