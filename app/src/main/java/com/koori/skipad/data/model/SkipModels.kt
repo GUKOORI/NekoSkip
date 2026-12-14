@@ -26,6 +26,7 @@ data class ExactSkipRule(
     val id: String,
     val name: String,
     val packageName: String,
+    val activityKeywords: List<String> = emptyList(),
     val viewIds: List<String> = emptyList(),
     val texts: List<String> = emptyList(),
     val relativePoint: RelativePoint? = null,
@@ -64,6 +65,7 @@ data class AppSettings(
     val detectionWindowMs: Long = 4500L,
     val whitelistPackages: Set<String> = emptySet(),
     val hotResumeDetectionEnabled: Boolean = true,
+    val wechatMiniProgramSkipEnabled: Boolean = true,
     val showToastOnSkip: Boolean = false,
     val elderModeEnabled: Boolean = false
 )
@@ -76,6 +78,7 @@ data class InstalledAppInfo(
 data class CapturedTargetInfo(
     val packageName: String,
     val appName: String,
+    val activityScope: String? = null,
     val viewId: String?,
     val text: String?,
     val xRatio: Float,

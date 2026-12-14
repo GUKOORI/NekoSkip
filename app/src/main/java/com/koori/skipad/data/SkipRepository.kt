@@ -41,6 +41,7 @@ class SkipRepository private constructor(private val appContext: Context) {
         val DETECTION_WINDOW_MS = longPreferencesKey("detection_window_ms")
         val WHITELIST_PACKAGES = stringSetPreferencesKey("whitelist_packages")
         val HOT_RESUME_DETECTION_ENABLED = booleanPreferencesKey("hot_resume_detection_enabled")
+        val WECHAT_MINI_PROGRAM_SKIP_ENABLED = booleanPreferencesKey("wechat_mini_program_skip_enabled")
         val SHOW_TOAST_ON_SKIP = booleanPreferencesKey("show_toast_on_skip")
         val ELDER_MODE_ENABLED = booleanPreferencesKey("elder_mode_enabled")
         val TOTAL_SKIP_COUNT = intPreferencesKey("total_skip_count")
@@ -66,6 +67,7 @@ class SkipRepository private constructor(private val appContext: Context) {
                 .coerceIn(MIN_WINDOW_MS, MAX_WINDOW_MS),
             whitelistPackages = prefs[Keys.WHITELIST_PACKAGES] ?: emptySet(),
             hotResumeDetectionEnabled = prefs[Keys.HOT_RESUME_DETECTION_ENABLED] ?: true,
+            wechatMiniProgramSkipEnabled = prefs[Keys.WECHAT_MINI_PROGRAM_SKIP_ENABLED] ?: true,
             showToastOnSkip = prefs[Keys.SHOW_TOAST_ON_SKIP] ?: false,
             elderModeEnabled = prefs[Keys.ELDER_MODE_ENABLED] ?: false
         )
@@ -123,6 +125,10 @@ class SkipRepository private constructor(private val appContext: Context) {
 
     suspend fun setHotResumeDetectionEnabled(enabled: Boolean) {
         dataStore.edit { it[Keys.HOT_RESUME_DETECTION_ENABLED] = enabled }
+    }
+
+    suspend fun setWechatMiniProgramSkipEnabled(enabled: Boolean) {
+        dataStore.edit { it[Keys.WECHAT_MINI_PROGRAM_SKIP_ENABLED] = enabled }
     }
 
     suspend fun setShowToastOnSkip(enabled: Boolean) {

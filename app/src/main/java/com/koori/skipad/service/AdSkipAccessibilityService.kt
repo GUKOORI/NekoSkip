@@ -3,6 +3,7 @@ package com.koori.skipad.service
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.content.BroadcastReceiver
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -65,8 +66,15 @@ class AdSkipAccessibilityService : AccessibilityService() {
     private var imePackages: Set<String> = emptySet()
 
     private val appNameCache = ConcurrentHashMap<String, String>()
+    private val activityClassCache = ConcurrentHashMap<String, Boolean>()
     private var isScreenReceiverRegistered = false
     private var overlayInspector: OverlayInspectorController? = null
+
+    @Volatile
+    private var currentForegroundPackage: String? = null
+
+    @Volatile
+    private var currentForegroundActivityClass: String? = null
 
     private val screenStateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -108,12 +116,6 @@ class AdSkipAccessibilityService : AccessibilityService() {
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
 
-        // 悬浮抓点器开启期间自动挂起跳过，方便用户从容拖动准星对准按钮
-        if (_isInspectorOverlayOpen.value) return
-
-        val settings = cachedSettings
-        if (!settings.serviceEnabledByUser) return
-
         val eventType = event.eventType
         if (eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
             eventType != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
@@ -124,6 +126,19 @@ class AdSkipAccessibilityService : AccessibilityService() {
         val pkg = event.packageName?.toString()?.takeIf { it.isNotBlank() }
             ?: rootInActiveWindow?.packageName?.toString()?.takeIf { it.isNotBlank() }
             ?: return
+        val eventClassName = event.className?.toString()
+        val isActivityWindow = if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            updateTrackedForegroundActivity(pkg, eventClassName)
+        } else {
+            false
+        }
+
+        // 悬浮抓点器开启期间自动挂起跳过，方便用户从容拖动准星对准按钮（但持续追踪前景 Activity 供抓点作用域绑定）
+        if (_isInspectorOverlayOpen.value) return
+
+        val settings = cachedSettings
+        if (!settings.serviceEnabledByUser) return
+
         val exempt = isPackageExempt(pkg, settings)
 
         if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
@@ -131,8 +146,11 @@ class AdSkipAccessibilityService : AccessibilityService() {
                 packageName = pkg,
                 isExempt = exempt,
                 windowDurationMs = settings.detectionWindowMs,
-                windowClassName = event.className?.toString(),
-                allowHotResume = settings.hotResumeDetectionEnabled
+                windowClassName = eventClassName,
+                windowId = event.windowId.takeIf { it >= 0 },
+                isActivityWindow = isActivityWindow,
+                allowHotResume = settings.hotResumeDetectionEnabled,
+                allowWechatMiniProgram = settings.wechatMiniProgramSkipEnabled
             )
             if (exempt) return
         } else {
@@ -161,6 +179,20 @@ class AdSkipAccessibilityService : AccessibilityService() {
         if (candidateRoots.isEmpty()) return
 
         val (screenWidth, screenHeight) = resolveRealScreenSize(candidateRoots)
+        val activeWindowClass = if (currentForegroundPackage == pkg) {
+            currentForegroundActivityClass
+        } else {
+            null
+        }
+        val isWechatMiniProgram = permit.isWechatMiniProgram
+        val allowGenericScan = if (pkg == WindowSessionGuard.WECHAT_PACKAGE_NAME &&
+            settings.wechatMiniProgramSkipEnabled
+        ) {
+            // 微信聊天主界面无开屏广告，仅在小程序容器（AppBrandUI*）内启用通用匹配，杜绝聊天页误触
+            isWechatMiniProgram
+        } else {
+            true
+        }
 
         var matchResult: AdRuleMatcher.MatchResult? = null
         var matchedPkg = pkg
@@ -173,7 +205,16 @@ class AdSkipAccessibilityService : AccessibilityService() {
                 genericKeywordEnabled = settings.genericKeywordEnabled,
                 screenWidth = screenWidth,
                 screenHeight = screenHeight,
-                sessionElapsedMs = permit.elapsedMs
+                sessionElapsedMs = permit.elapsedMs,
+                currentWindowClass = if (effectivePkg == currentForegroundPackage) activeWindowClass else null,
+                allowGenericScan = if (effectivePkg == WindowSessionGuard.WECHAT_PACKAGE_NAME &&
+                    settings.wechatMiniProgramSkipEnabled
+                ) {
+                    isWechatMiniProgram
+                } else {
+                    allowGenericScan
+                },
+                isMiniProgramContext = isWechatMiniProgram && effectivePkg == WindowSessionGuard.WECHAT_PACKAGE_NAME
             )
             if (result != null) {
                 matchResult = result
@@ -187,13 +228,15 @@ class AdSkipAccessibilityService : AccessibilityService() {
             return
         }
 
+        val effectiveMiniProgram = isWechatMiniProgram && matchedPkg == WindowSessionGuard.WECHAT_PACKAGE_NAME
         executeSkipAction(
             matchResult = matchResult,
             packageName = matchedPkg,
             sessionId = permit.sessionId,
-            forceGestureOnly = permit.forceGestureOnly || matchResult.preferGesture,
+            forceGestureOnly = permit.forceGestureOnly || matchResult.preferGesture || effectiveMiniProgram,
             screenWidth = screenWidth,
-            screenHeight = screenHeight
+            screenHeight = screenHeight,
+            isWechatMiniProgram = effectiveMiniProgram
         )
     }
 
@@ -278,7 +321,19 @@ class AdSkipAccessibilityService : AccessibilityService() {
             return
         }
 
-        val appName = resolveAppName(targetPkg)
+        val isMiniProgramCapture = targetPkg == WindowSessionGuard.WECHAT_PACKAGE_NAME &&
+            currentForegroundPackage == WindowSessionGuard.WECHAT_PACKAGE_NAME &&
+            WindowSessionGuard.isWechatMiniProgramClass(currentForegroundActivityClass)
+        val activityScope = if (isMiniProgramCapture) {
+            resolveMiniProgramScopeKeyword(currentForegroundActivityClass)
+        } else {
+            null
+        }
+        val appName = if (isMiniProgramCapture) {
+            WECHAT_MINI_PROGRAM_DISPLAY_NAME
+        } else {
+            resolveAppName(targetPkg)
+        }
         val now = System.currentTimeMillis()
         val rule = RuleInspectorEngine.buildCapturedRule(
             packageName = targetPkg,
@@ -290,6 +345,7 @@ class AdSkipAccessibilityService : AccessibilityService() {
             screenWidth = screenW,
             screenHeight = screenH,
             forceCoordinateOnly = forceCoordinateOnly,
+            activityKeywords = listOfNotNull(activityScope),
             timestampMs = now
         )
 
@@ -307,6 +363,7 @@ class AdSkipAccessibilityService : AccessibilityService() {
         _lastCapturedTarget.value = CapturedTargetInfo(
             packageName = targetPkg,
             appName = appName,
+            activityScope = activityScope,
             viewId = rule.viewIds.firstOrNull(),
             text = rule.texts.firstOrNull(),
             xRatio = xRatio,
@@ -445,7 +502,8 @@ class AdSkipAccessibilityService : AccessibilityService() {
         sessionId: Long,
         forceGestureOnly: Boolean,
         screenWidth: Int,
-        screenHeight: Int
+        screenHeight: Int,
+        isWechatMiniProgram: Boolean = false
     ) {
         when (matchResult) {
             is AdRuleMatcher.MatchResult.NodeTarget -> {
@@ -457,7 +515,7 @@ class AdSkipAccessibilityService : AccessibilityService() {
                     )
                     if (clickChannel != null) {
                         sessionGuard.markNodeClickDispatched(sessionId)
-                        recordSkipLog(packageName, matchResult, clickChannel)
+                        recordSkipLog(packageName, matchResult, clickChannel, isWechatMiniProgram)
                         return
                     }
                 }
@@ -471,7 +529,7 @@ class AdSkipAccessibilityService : AccessibilityService() {
                     screenHeight = screenHeight,
                     onSuccess = {
                         sessionGuard.markGestureClickCompleted(sessionId)
-                        recordSkipLog(packageName, matchResult, SkipActionChannel.GESTURE_CLICK)
+                        recordSkipLog(packageName, matchResult, SkipActionChannel.GESTURE_CLICK, isWechatMiniProgram)
                     },
                     onFailure = {
                         sessionGuard.releaseTriggerOnFailure(sessionId)
@@ -487,7 +545,7 @@ class AdSkipAccessibilityService : AccessibilityService() {
                     screenHeight = screenHeight,
                     onSuccess = {
                         sessionGuard.markGestureClickCompleted(sessionId)
-                        recordSkipLog(packageName, matchResult, SkipActionChannel.GESTURE_CLICK)
+                        recordSkipLog(packageName, matchResult, SkipActionChannel.GESTURE_CLICK, isWechatMiniProgram)
                     },
                     onFailure = {
                         sessionGuard.releaseTriggerOnFailure(sessionId)
@@ -574,9 +632,14 @@ class AdSkipAccessibilityService : AccessibilityService() {
     private fun recordSkipLog(
         packageName: String,
         matchResult: AdRuleMatcher.MatchResult,
-        channel: SkipActionChannel
+        channel: SkipActionChannel,
+        isWechatMiniProgram: Boolean = false
     ) {
-        val appName = resolveAppName(packageName)
+        val appName = if (isWechatMiniProgram) {
+            WECHAT_MINI_PROGRAM_DISPLAY_NAME
+        } else {
+            resolveAppName(packageName)
+        }
         val entry = SkipLogEntry(
             id = UUID.randomUUID().toString(),
             timestampMs = System.currentTimeMillis(),
@@ -592,6 +655,56 @@ class AdSkipAccessibilityService : AccessibilityService() {
         }
         if (cachedSettings.showToastOnSkip) {
             showToast("喵跳跳已跳过：$appName")
+        }
+    }
+
+    private fun updateTrackedForegroundActivity(packageName: String, className: String?): Boolean {
+        val isActivity = isRealActivityWindow(packageName, className)
+        // 忽略自身悬浮层、SystemUI 状态栏/通知与输入法窗口，防止打断抓点作用域或小程序页面上下文追踪
+        if (packageName == applicationContext.packageName ||
+            packageName == "com.android.systemui" ||
+            packageName in imePackages
+        ) {
+            return isActivity
+        }
+        if (packageName != currentForegroundPackage) {
+            currentForegroundPackage = packageName
+            currentForegroundActivityClass = if (isActivity) className else null
+        } else if (isActivity) {
+            currentForegroundActivityClass = className
+        }
+        return isActivity
+    }
+
+    private fun isRealActivityWindow(packageName: String, className: String?): Boolean {
+        val cls = className?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+        if (WindowSessionGuard.isWechatMiniProgramClass(cls)) return true
+        if (cls.startsWith("android.widget.") ||
+            cls.startsWith("android.view.") ||
+            cls.startsWith("android.app.Dialog") ||
+            cls.startsWith("android.app.AlertDialog")
+        ) {
+            return false
+        }
+        val key = "$packageName/$cls"
+        return activityClassCache.getOrPut(key) {
+            if (activityClassCache.size > 256) {
+                activityClassCache.clear()
+            }
+            val queried = runCatching {
+                packageManager.getActivityInfo(ComponentName(packageName, cls), 0)
+                true
+            }.getOrNull()
+            queried ?: WindowSessionGuard.isLikelyActivityClass(cls)
+        }
+    }
+
+    private fun resolveMiniProgramScopeKeyword(className: String?): String {
+        val lower = className?.lowercase().orEmpty()
+        return when {
+            lower.contains("appbrandpluginui") -> "AppBrandPluginUI"
+            lower.contains("appbrandintoolsui") -> "AppBrandInToolsUI"
+            else -> "AppBrandUI"
         }
     }
 
@@ -678,6 +791,7 @@ class AdSkipAccessibilityService : AccessibilityService() {
         private const val TAG = "AdSkipService"
         private const val MAX_PARENT_CLIMB_DEPTH = 3
         private const val GESTURE_TAP_DURATION_MS = 50L
+        private const val WECHAT_MINI_PROGRAM_DISPLAY_NAME = "微信·小程序"
 
         private val BUILTIN_SYSTEM_EXEMPT_PACKAGES = setOf(
             "android",

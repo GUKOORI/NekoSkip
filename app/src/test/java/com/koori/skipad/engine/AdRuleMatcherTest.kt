@@ -30,7 +30,11 @@ class AdRuleMatcherTest {
             "跳过（3s）",
             "跳过>",
             "3s 关闭",
-            "关闭 3s"
+            "关闭 3s",
+            "广告 | 跳过",
+            "广告 跳过",
+            "广告 3s | 跳过",
+            "广告 | 跳过 3s"
         )
         validSamples.forEach { sample ->
             assertTrue("Expected match for: $sample", AdRuleMatcher.isGenericSkipText(sample))
@@ -46,6 +50,12 @@ class AdRuleMatcherTest {
             "跳过权限",
             "Skip Login",
             "关闭", // 无倒计时的纯“关闭”拒绝以防误触普通弹窗
+            "3秒后可跳过",
+            "5秒后跳过",
+            "3s后可关闭",
+            "退出小程序",
+            "关闭小程序",
+            "重新进入小程序",
             "点击这里跳过本条非常长的开屏广告提示",
             "立即查看详情",
             ""
@@ -132,5 +142,18 @@ class AdRuleMatcherTest {
                 isEditable = true
             )
         )
+    }
+
+    @Test
+    fun enforcesActivityKeywordScopingForExactRules() {
+        // 未限定页面类名时，任何页面均放行（兼容旧规则）
+        assertTrue(AdRuleMatcher.matchesActivityKeywords(emptyList(), null))
+        assertTrue(AdRuleMatcher.matchesActivityKeywords(emptyList(), "com.tencent.mm.ui.LauncherUI"))
+
+        // 限定 AppBrandUI 时，仅微信小程序容器命中，微信聊天主界面严格拦截
+        val scope = listOf("AppBrandUI")
+        assertTrue(AdRuleMatcher.matchesActivityKeywords(scope, "com.tencent.mm.plugin.appbrand.ui.AppBrandUI0"))
+        assertFalse(AdRuleMatcher.matchesActivityKeywords(scope, "com.tencent.mm.ui.LauncherUI"))
+        assertFalse(AdRuleMatcher.matchesActivityKeywords(scope, null))
     }
 }

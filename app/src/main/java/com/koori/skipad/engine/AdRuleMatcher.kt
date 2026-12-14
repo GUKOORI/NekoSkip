@@ -28,19 +28,21 @@ object AdRuleMatcher {
         "跳过",
         "Skip",
         "SKIP",
-        "关闭广告"
+        "关闭广告",
+        "关闭"
     )
 
     /**
      * 通用开屏跳过按钮正则：
      * 覆盖常见变体：
      * 跳过、跳过广告、跳过此广告、点击跳过、关闭广告、
+     * 广告 | 跳过、广告 跳过、广告 3s | 跳过、
      * 3s 跳过、3s | 跳过、3秒·跳过、5 | 跳过广告、
      * 跳过 5、跳过 5s、跳过 5 秒、跳过 | 3s、跳过(3)、跳过（3s）、跳过>、
      * Skip、Skip Ad、Skip 3s、3s | Skip、3s 关闭、关闭 3s
      */
     private val GENERIC_SKIP_REGEX = Regex(
-        pattern = """^(?:\d{1,2}\s*[sS秒]?\s*[\|丨·•/\-\s]?\s*)?(?:点击\s*)?(?:跳过(?:此?广告)?|关闭广告|skip(?:\s*ad)?)(?:\s*[\|丨·•/\(\[（【\-\s]?\s*\d{1,2}\s*[sS秒]?[\)\]）】]?)?\s*[>›»]?$""",
+        pattern = """^(?:广告\s*[\|丨·•/\-\s]\s*)?(?:\d{1,2}\s*[sS秒]?\s*[\|丨·•/\-\s]?\s*)?(?:点击\s*)?(?:跳过(?:此?广告)?|关闭广告|skip(?:\s*ad)?)(?:\s*[\|丨·•/\(\[（【\-\s]?\s*\d{1,2}\s*[sS秒]?[\)\]）】]?)?\s*[>›»]?$""",
         option = RegexOption.IGNORE_CASE
     )
 
@@ -72,6 +74,15 @@ object AdRuleMatcher {
         "跳过检测",
         "跳过认证",
         "跳过注册",
+        "后可跳过",
+        "后跳过",
+        "后可关闭",
+        "后关闭",
+        "秒后",
+        "s后",
+        "退出小程序",
+        "关闭小程序",
+        "重新进入小程序",
         "skip login",
         "skip intro",
         "skip setup",
@@ -135,7 +146,10 @@ object AdRuleMatcher {
         genericKeywordEnabled: Boolean,
         screenWidth: Int,
         screenHeight: Int,
-        sessionElapsedMs: Long
+        sessionElapsedMs: Long,
+        currentWindowClass: String? = null,
+        allowGenericScan: Boolean = true,
+        isMiniProgramContext: Boolean = false
     ): MatchResult? {
         if (screenWidth <= 0 || screenHeight <= 0) return null
 
@@ -146,16 +160,19 @@ object AdRuleMatcher {
             rules = exactRules,
             screenWidth = screenWidth,
             screenHeight = screenHeight,
-            sessionElapsedMs = sessionElapsedMs
+            sessionElapsedMs = sessionElapsedMs,
+            currentWindowClass = currentWindowClass,
+            isMiniProgramContext = isMiniProgramContext
         )
         if (exactMatch != null) return exactMatch
 
         // Level 2: 通用关键词正则 + 广告 SDK 通用 viewId 兜底
-        if (!genericKeywordEnabled) return null
+        if (!genericKeywordEnabled || !allowGenericScan) return null
         return matchGeneric(
             rootNode = rootNode,
             screenWidth = screenWidth,
-            screenHeight = screenHeight
+            screenHeight = screenHeight,
+            isMiniProgramContext = isMiniProgramContext
         )
     }
 
@@ -165,9 +182,15 @@ object AdRuleMatcher {
         rules: List<ExactSkipRule>,
         screenWidth: Int,
         screenHeight: Int,
-        sessionElapsedMs: Long
+        sessionElapsedMs: Long,
+        currentWindowClass: String?,
+        isMiniProgramContext: Boolean
     ): MatchResult? {
-        val packageRules = rules.filter { it.enabled && it.packageName == packageName }
+        val packageRules = rules.filter {
+            it.enabled &&
+                it.packageName == packageName &&
+                matchesActivityKeywords(it.activityKeywords, currentWindowClass)
+        }
         if (packageRules.isEmpty()) return null
 
         for (rule in packageRules) {
@@ -191,7 +214,7 @@ object AdRuleMatcher {
                             matchType = RuleMatchType.EXACT_RULE,
                             ruleName = rule.name,
                             matchedText = label,
-                            preferGesture = isAdSdkNode(node)
+                            preferGesture = isMiniProgramContext || isAdSdkNode(node)
                         )
                     }
                 }
@@ -219,7 +242,7 @@ object AdRuleMatcher {
                             matchType = RuleMatchType.EXACT_RULE,
                             ruleName = rule.name,
                             matchedText = text,
-                            preferGesture = isAdSdkNode(node)
+                            preferGesture = isMiniProgramContext || isAdSdkNode(node)
                         )
                     }
                 }
@@ -244,16 +267,17 @@ object AdRuleMatcher {
     private fun matchGeneric(
         rootNode: AccessibilityNodeInfo,
         screenWidth: Int,
-        screenHeight: Int
+        screenHeight: Int,
+        isMiniProgramContext: Boolean
     ): MatchResult? {
-        // 2.1 优先使用系统原生文本索引：无视嵌套深度和节点数上限，快速定位深层广告 SDK 的跳过按钮
+        // 2.1 优先使用系统原生文本索引：无视嵌套深度和节点数上限，快速定位深层广告 SDK / 小程序 WebView 的跳过按钮
         for (seed in NATIVE_TEXT_SEEDS) {
             val candidates = runCatching {
                 rootNode.findAccessibilityNodeInfosByText(seed)
             }.getOrNull().orEmpty()
 
             for (node in candidates) {
-                val matched = evaluateGenericTextNode(node, screenWidth, screenHeight)
+                val matched = evaluateGenericTextNode(node, screenWidth, screenHeight, isMiniProgramContext)
                 if (matched != null) return matched
             }
         }
@@ -268,7 +292,7 @@ object AdRuleMatcher {
             val (node, depth) = queue.removeFirst()
             visited++
 
-            val textMatched = evaluateGenericTextNode(node, screenWidth, screenHeight)
+            val textMatched = evaluateGenericTextNode(node, screenWidth, screenHeight, isMiniProgramContext)
             if (textMatched != null) return textMatched
 
             if (sdkViewIdFallback == null) {
@@ -308,7 +332,8 @@ object AdRuleMatcher {
     private fun evaluateGenericTextNode(
         node: AccessibilityNodeInfo,
         screenWidth: Int,
-        screenHeight: Int
+        screenHeight: Int,
+        isMiniProgramContext: Boolean
     ): MatchResult.NodeTarget? {
         val text = extractNodeText(node) ?: return null
         val rect = Rect()
@@ -333,10 +358,20 @@ object AdRuleMatcher {
             node = node,
             bounds = rect,
             matchType = RuleMatchType.GENERIC_KEYWORD,
-            ruleName = "通用关键词规则",
+            ruleName = if (isMiniProgramContext) "微信小程序通用规则" else "通用关键词规则",
             matchedText = normalizeText(text),
-            preferGesture = isAdSdkNode(node)
+            preferGesture = isMiniProgramContext || isAdSdkNode(node)
         )
+    }
+
+    fun matchesActivityKeywords(
+        activityKeywords: List<String>,
+        currentWindowClass: String?
+    ): Boolean {
+        val cleaned = activityKeywords.map { it.trim() }.filter { it.isNotEmpty() }
+        if (cleaned.isEmpty()) return true
+        val current = currentWindowClass?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+        return cleaned.any { keyword -> current.contains(keyword, ignoreCase = true) }
     }
 
     /**

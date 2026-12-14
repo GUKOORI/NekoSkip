@@ -166,4 +166,141 @@ class WindowSessionGuardTest {
         assertNotNull(secondSession)
         assertTrue(guard.tryBeginTrigger(secondSession!!))
     }
+
+    @Test
+    fun reopensExtendedWindowWhenEnteringWechatMiniProgramAfterWechatIdleSleep() {
+        var now = 10_000L
+        val guard = WindowSessionGuard(clock = { now })
+
+        // 1. 打开微信聊天主界面
+        val wechatMainSession = guard.onWindowStateChanged(
+            packageName = WindowSessionGuard.WECHAT_PACKAGE_NAME,
+            isExempt = false,
+            windowClassName = "com.tencent.mm.ui.LauncherUI"
+        )
+        assertNotNull(wechatMainSession)
+
+        // 2. 在微信里聊了 6 秒（常规 4500ms 窗口已休眠，但期间一直在聊天未超过 10s 静默阈值）
+        now += 3_000L
+        guard.ensureSessionOnContentChanged(WindowSessionGuard.WECHAT_PACKAGE_NAME, isExempt = false)
+        now += 3_000L
+        guard.ensureSessionOnContentChanged(WindowSessionGuard.WECHAT_PACKAGE_NAME, isExempt = false)
+        assertNull(guard.acquireScanPermit(WindowSessionGuard.WECHAT_PACKAGE_NAME, isExempt = false, ignoreThrottle = true))
+
+        // 3. 在微信里点开小程序（同包名 com.tencent.mm，容器为 AppBrandUI0）-> 立即开启 >= 6500ms 小程序检测窗
+        now += 500L
+        val miniSession = guard.onWindowStateChanged(
+            packageName = WindowSessionGuard.WECHAT_PACKAGE_NAME,
+            isExempt = false,
+            windowClassName = "com.tencent.mm.plugin.appbrand.ui.AppBrandUI0",
+            windowId = 41
+        )
+        assertNotNull(miniSession)
+        val permitStart = guard.acquireScanPermit(WindowSessionGuard.WECHAT_PACKAGE_NAME, isExempt = false, ignoreThrottle = true)
+        assertNotNull(permitStart)
+        assertTrue(permitStart!!.isWechatMiniProgram)
+
+        // 4. 加载转圈 5.5 秒后仍处于小程序检测窗内（超过普通 4.5s 阈值）
+        now += 5_500L
+        val permitLate = guard.acquireScanPermit(WindowSessionGuard.WECHAT_PACKAGE_NAME, isExempt = false, ignoreThrottle = true)
+        assertNotNull(permitLate)
+        assertTrue(permitLate!!.isWechatMiniProgram)
+
+        // 5. 超过 6500ms 自动休眠
+        now += 1_200L
+        assertNull(guard.acquireScanPermit(WindowSessionGuard.WECHAT_PACKAGE_NAME, isExempt = false, ignoreThrottle = true))
+    }
+
+    @Test
+    fun handlesSequentialWechatMiniProgramsAndIgnoresInAppDialogs() {
+        var now = 20_000L
+        val guard = WindowSessionGuard(clock = { now })
+
+        // 进入微信聊天页 -> 进入小程序 A (AppBrandUI0)
+        guard.onWindowStateChanged(
+            packageName = WindowSessionGuard.WECHAT_PACKAGE_NAME,
+            isExempt = false,
+            windowClassName = "com.tencent.mm.ui.LauncherUI"
+        )
+        now += 500L
+        val miniA = guard.onWindowStateChanged(
+            packageName = WindowSessionGuard.WECHAT_PACKAGE_NAME,
+            isExempt = false,
+            windowClassName = "com.tencent.mm.plugin.appbrand.ui.AppBrandUI0",
+            windowId = 101
+        )!!
+        assertTrue(guard.tryBeginTrigger(miniA))
+        guard.markGestureClickCompleted(miniA)
+
+        // 小程序 A 内部弹出 Dialog / FrameLayout，不应误重开检测窗
+        now += 500L
+        assertNull(
+            guard.onWindowStateChanged(
+                packageName = WindowSessionGuard.WECHAT_PACKAGE_NAME,
+                isExempt = false,
+                windowClassName = "com.tencent.mm.ui.widget.dialog.MMAlertDialog",
+                windowId = 102
+            )
+        )
+        assertNull(guard.acquireScanPermit(WindowSessionGuard.WECHAT_PACKAGE_NAME, isExempt = false, ignoreThrottle = true))
+
+        // 退出小程序 A 返回微信聊天主界面 -> 微信主界面保持休眠不扫描
+        now += 500L
+        assertNull(
+            guard.onWindowStateChanged(
+                packageName = WindowSessionGuard.WECHAT_PACKAGE_NAME,
+                isExempt = false,
+                windowClassName = "com.tencent.mm.ui.LauncherUI",
+                windowId = 100
+            )
+        )
+        assertNull(guard.acquireScanPermit(WindowSessionGuard.WECHAT_PACKAGE_NAME, isExempt = false, ignoreThrottle = true))
+
+        // 1 秒后立刻点开小程序 B（即使系统复用 AppBrandUI0）-> 立即开启全新检测窗
+        now += 1_000L
+        val miniB = guard.onWindowStateChanged(
+            packageName = WindowSessionGuard.WECHAT_PACKAGE_NAME,
+            isExempt = false,
+            windowClassName = "com.tencent.mm.plugin.appbrand.ui.AppBrandUI0",
+            windowId = 103
+        )
+        assertNotNull(miniB)
+        assertTrue(guard.tryBeginTrigger(miniB!!))
+        guard.markGestureClickCompleted(miniB)
+
+        // 1.5 秒后从小程序 B 直接跳转到小程序 C（AppBrandUI1）-> 立即重开检测窗
+        now += 1_500L
+        val miniC = guard.onWindowStateChanged(
+            packageName = WindowSessionGuard.WECHAT_PACKAGE_NAME,
+            isExempt = false,
+            windowClassName = "com.tencent.mm.plugin.appbrand.ui.AppBrandUI1",
+            windowId = 104
+        )
+        assertNotNull(miniC)
+        val permitC = guard.acquireScanPermit(WindowSessionGuard.WECHAT_PACKAGE_NAME, isExempt = false, ignoreThrottle = true)
+        assertNotNull(permitC)
+        assertTrue(permitC!!.isWechatMiniProgram)
+    }
+
+    @Test
+    fun respectsWechatMiniProgramSwitchWhenDisabled() {
+        var now = 30_000L
+        val guard = WindowSessionGuard(clock = { now })
+
+        guard.onWindowStateChanged(
+            packageName = WindowSessionGuard.WECHAT_PACKAGE_NAME,
+            isExempt = false,
+            windowClassName = "com.tencent.mm.ui.LauncherUI",
+            allowWechatMiniProgram = false
+        )
+        now += 5_000L
+        assertNull(
+            guard.onWindowStateChanged(
+                packageName = WindowSessionGuard.WECHAT_PACKAGE_NAME,
+                isExempt = false,
+                windowClassName = "com.tencent.mm.plugin.appbrand.ui.AppBrandUI0",
+                allowWechatMiniProgram = false
+            )
+        )
+    }
 }

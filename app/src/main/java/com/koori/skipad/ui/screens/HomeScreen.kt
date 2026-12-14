@@ -46,6 +46,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.koori.skipad.data.model.CapturedTargetInfo
 import com.koori.skipad.data.model.RomVendorGuide
+import com.koori.skipad.service.WindowSessionGuard
 import com.koori.skipad.ui.MainUiState
 import java.util.Locale
 import kotlin.math.roundToLong
@@ -60,6 +61,8 @@ fun HomeScreen(
     onToggleInspectorOverlay: () -> Unit,
     onDetectionWindowChange: (Long) -> Unit,
     onToggleHotResume: (Boolean) -> Unit,
+    onToggleWechatMiniProgram: (Boolean) -> Unit,
+    onRemoveWechatFromWhitelist: () -> Unit,
     onToggleShowToast: (Boolean) -> Unit,
     onToggleElderMode: (Boolean) -> Unit
 ) {
@@ -128,12 +131,16 @@ fun HomeScreen(
             AdvancedSettingsCard(
                 detectionWindowMs = state.settings.detectionWindowMs,
                 hotResumeEnabled = state.settings.hotResumeDetectionEnabled,
+                wechatMiniProgramEnabled = state.settings.wechatMiniProgramSkipEnabled,
+                isWechatWhitelisted = WindowSessionGuard.WECHAT_PACKAGE_NAME in state.settings.whitelistPackages,
                 showToastOnSkip = state.settings.showToastOnSkip,
                 elderModeEnabled = state.settings.elderModeEnabled,
                 whitelistCount = state.settings.whitelistPackages.size,
                 enabledRuleCount = state.rulesConfig.rules.count { it.enabled },
                 onDetectionWindowChange = onDetectionWindowChange,
                 onToggleHotResume = onToggleHotResume,
+                onToggleWechatMiniProgram = onToggleWechatMiniProgram,
+                onRemoveWechatFromWhitelist = onRemoveWechatFromWhitelist,
                 onToggleShowToast = onToggleShowToast,
                 onToggleElderMode = onToggleElderMode
             )
@@ -377,7 +384,7 @@ private fun ServiceStatusCard(
                     Text(
                         text = when {
                             isInspectorOpen -> "已自动暂停跳过，方便你拖动红圈抓硬碴广告"
-                            isActive && isServiceConnected -> "服务已连接 · 全面屏物理坐标 + 热启动监测就绪"
+                            isActive && isServiceConnected -> "服务已连接 · 全面屏物理坐标 + 热启动 + 小程序监测就绪"
                             isActive -> "系统已授权 · 等待无障碍服务绑定回调"
                             isPaused -> "系统无障碍保持开启，当前不会触发点击"
                             else -> "请按下方本机品牌指引前往开启「喵跳跳」"
@@ -517,6 +524,7 @@ private fun OverlayInspectorCard(
                             fontWeight = FontWeight.SemiBold
                         )
                         val detail = buildString {
+                            captured.activityScope?.let { append("限定页面=$it  ") }
                             captured.viewId?.let { append("viewId=$it  ") }
                             captured.text?.let { append("text=「$it」  ") }
                             append(
@@ -673,12 +681,16 @@ private fun CompactStepRow(
 private fun AdvancedSettingsCard(
     detectionWindowMs: Long,
     hotResumeEnabled: Boolean,
+    wechatMiniProgramEnabled: Boolean,
+    isWechatWhitelisted: Boolean,
     showToastOnSkip: Boolean,
     elderModeEnabled: Boolean,
     whitelistCount: Int,
     enabledRuleCount: Int,
     onDetectionWindowChange: (Long) -> Unit,
     onToggleHotResume: (Boolean) -> Unit,
+    onToggleWechatMiniProgram: (Boolean) -> Unit,
+    onRemoveWechatFromWhitelist: () -> Unit,
     onToggleShowToast: (Boolean) -> Unit,
     onToggleElderMode: (Boolean) -> Unit
 ) {
@@ -754,6 +766,43 @@ private fun AdvancedSettingsCard(
                 checked = hotResumeEnabled,
                 onCheckedChange = onToggleHotResume
             )
+
+            SettingSwitchRow(
+                title = "微信小程序开屏跳过",
+                subtitle = "自动监测微信内打开的小程序启动页（AppBrandUI），不影响微信聊天主界面；连续切换多个小程序也可跳过",
+                checked = wechatMiniProgramEnabled,
+                onCheckedChange = onToggleWechatMiniProgram
+            )
+
+            if (wechatMiniProgramEnabled && isWechatWhitelisted) {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.7f),
+                        contentColor = MaterialTheme.colorScheme.onErrorContainer
+                    )
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "微信当前在白名单中，移出后小程序跳过才会生效（聊天页默认免检）",
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        FilledTonalButton(
+                            onClick = onRemoveWechatFromWhitelist,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                        ) {
+                            Text("移出白名单", style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
+                }
+            }
 
             SettingSwitchRow(
                 title = "跳过成功轻提示（Toast）",

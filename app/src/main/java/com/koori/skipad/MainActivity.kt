@@ -39,6 +39,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.koori.skipad.service.WindowSessionGuard
 import com.koori.skipad.ui.MainViewModel
 import com.koori.skipad.ui.screens.HomeScreen
 import com.koori.skipad.ui.screens.LogsScreen
@@ -176,6 +177,10 @@ private fun SkipAdAppRoot(
                     onToggleInspectorOverlay = viewModel::toggleInspectorOverlay,
                     onDetectionWindowChange = viewModel::setDetectionWindowMs,
                     onToggleHotResume = viewModel::setHotResumeDetectionEnabled,
+                    onToggleWechatMiniProgram = viewModel::setWechatMiniProgramSkipEnabled,
+                    onRemoveWechatFromWhitelist = {
+                        viewModel.removeFromWhitelist(WindowSessionGuard.WECHAT_PACKAGE_NAME)
+                    },
                     onToggleShowToast = viewModel::setShowToastOnSkip,
                     onToggleElderMode = viewModel::setElderModeEnabled
                 )

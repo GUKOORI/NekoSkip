@@ -434,6 +434,13 @@ private fun ExactRuleCard(
 
             Spacer(modifier = Modifier.height(6.dp))
 
+            if (rule.activityKeywords.isNotEmpty()) {
+                Text(
+                    text = "限定页面: ${rule.activityKeywords.joinToString(", ")}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
             if (rule.viewIds.isNotEmpty()) {
                 Text(
                     text = "viewId: ${rule.viewIds.joinToString(", ")}",
@@ -466,6 +473,7 @@ private fun AddExactRuleDialog(
 ) {
     var name by remember { mutableStateOf("") }
     var packageName by remember { mutableStateOf("") }
+    var activityKeywordsText by remember { mutableStateOf("") }
     var viewIdText by remember { mutableStateOf("") }
     var textKeywords by remember { mutableStateOf("") }
     var xRatioStr by remember { mutableStateOf("") }
@@ -496,6 +504,14 @@ private fun AddExactRuleDialog(
                     onValueChange = { packageName = it; errorMsg = null },
                     label = { Text("应用包名（必填）") },
                     placeholder = { Text("例如：com.example.app") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = activityKeywordsText,
+                    onValueChange = { activityKeywordsText = it; errorMsg = null },
+                    label = { Text("限定页面类名（逗号分隔，可选）") },
+                    placeholder = { Text("例如：AppBrandUI（留空全应用生效）") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -556,6 +572,7 @@ private fun AddExactRuleDialog(
                     errorMsg = "请填写应用包名"
                     return@Button
                 }
+                val activityKeywords = activityKeywordsText.split(',', '，').map { it.trim() }.filter { it.isNotEmpty() }
                 val viewIds = viewIdText.split(',', '，').map { it.trim() }.filter { it.isNotEmpty() }
                 val texts = textKeywords.split(',', '，').map { it.trim() }.filter { it.isNotEmpty() }
                 val point = if (xRatioStr.isNotBlank() || yRatioStr.isNotBlank()) {
@@ -581,6 +598,7 @@ private fun AddExactRuleDialog(
                         id = safeId,
                         name = ruleName,
                         packageName = pkg,
+                        activityKeywords = activityKeywords,
                         viewIds = viewIds,
                         texts = texts,
                         relativePoint = point,
@@ -781,7 +799,7 @@ private fun JsonRulesDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    text = "支持按 packageName、viewIds、texts、relativePoint(xRatio/yRatio) 配置规则：",
+                    text = "支持按 packageName、activityKeywords、viewIds、texts、relativePoint(xRatio/yRatio) 配置规则：",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

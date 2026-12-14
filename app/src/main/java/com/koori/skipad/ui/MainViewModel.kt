@@ -161,6 +161,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun setWechatMiniProgramSkipEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.setWechatMiniProgramSkipEnabled(enabled)
+        }
+    }
+
     fun setShowToastOnSkip(enabled: Boolean) {
         viewModelScope.launch {
             repository.setShowToastOnSkip(enabled)

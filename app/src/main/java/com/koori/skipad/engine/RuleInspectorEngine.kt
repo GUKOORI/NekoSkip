@@ -104,6 +104,7 @@ object RuleInspectorEngine {
         screenWidth: Int,
         screenHeight: Int,
         forceCoordinateOnly: Boolean,
+        activityKeywords: List<String> = emptyList(),
         timestampMs: Long = System.currentTimeMillis()
     ): ExactSkipRule {
         val safeW = screenWidth.coerceAtLeast(1)
@@ -118,6 +119,10 @@ object RuleInspectorEngine {
             text?.let { AdRuleMatcher.normalizeText(it) }
                 ?.takeIf { it.isNotEmpty() && it.length <= MAX_CAPTURED_TEXT_LEN }
         }
+        val cleanActivityKeywords = activityKeywords
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
 
         val useCoordinate = forceCoordinateOnly || (cleanViewId == null && cleanText == null)
         val sanitizedPkg = packageName.replace(Regex("""[^a-zA-Z0-9_]"""), "_").take(28)
@@ -128,6 +133,7 @@ object RuleInspectorEngine {
             id = "cap_${sanitizedPkg}_$suffix",
             name = "$appName（$modeTag）",
             packageName = packageName,
+            activityKeywords = cleanActivityKeywords,
             viewIds = listOfNotNull(cleanViewId),
             texts = listOfNotNull(cleanText),
             relativePoint = if (useCoordinate) RelativePoint(xRatio, yRatio) else null,

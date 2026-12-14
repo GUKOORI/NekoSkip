@@ -20,14 +20,17 @@ class WindowSessionGuard(
     private val minScanIntervalMs: Long = DEFAULT_MIN_SCAN_INTERVAL_MS,
     private val nodeClickRetryCooldownMs: Long = DEFAULT_NODE_CLICK_RETRY_COOLDOWN_MS,
     private val hotResumeIdleThresholdMs: Long = DEFAULT_HOT_RESUME_IDLE_THRESHOLD_MS,
-    private val splashReopenCooldownMs: Long = DEFAULT_SPLASH_REOPEN_COOLDOWN_MS
+    private val splashReopenCooldownMs: Long = DEFAULT_SPLASH_REOPEN_COOLDOWN_MS,
+    private val miniProgramWindowMs: Long = DEFAULT_MINI_PROGRAM_WINDOW_MS,
+    private val miniProgramSwitchDebounceMs: Long = DEFAULT_MINI_PROGRAM_SWITCH_DEBOUNCE_MS
 ) {
 
     data class ScanPermit(
         val sessionId: Long,
         val packageName: String,
         val elapsedMs: Long,
-        val forceGestureOnly: Boolean
+        val forceGestureOnly: Boolean,
+        val isWechatMiniProgram: Boolean = false
     )
 
     private data class LaunchSession(
@@ -35,6 +38,7 @@ class WindowSessionGuard(
         val packageName: String,
         val startedAtMs: Long,
         val expiresAtMs: Long,
+        val isWechatMiniProgram: Boolean = false,
         var lastEventAtMs: Long = startedAtMs,
         var lastScanAtMs: Long = 0L,
         var nodeClickAttempted: Boolean = false,
@@ -47,10 +51,15 @@ class WindowSessionGuard(
 
     private var nextSessionId: Long = 1L
     private var activeSession: LaunchSession? = null
+    private var inWechatMiniProgram: Boolean = false
+    private var lastMiniProgramInstanceKey: String? = null
+    private var lastMiniProgramEnteredAtMs: Long = 0L
 
     /**
      * 收到 TYPE_WINDOW_STATE_CHANGED 时调用。
-     * @param windowClassName 当前窗口类名（用于识别热启动弹出的 Splash/Ad Activity）
+     * @param windowClassName 当前窗口类名（用于识别热启动 Splash/Ad Activity 与微信小程序容器 AppBrandUI）
+     * @param windowId 当前无障碍窗口 ID（用于区分微信多槽位小程序切换）
+     * @param isActivityWindow 当前类名是否为真正的 Activity 级窗口（过滤 Dialog/PopupWindow 等页内弹窗）
      * @return 若开启或延续了活跃窗口，返回 sessionId；若豁免/进入休眠，返回 null。
      */
     @Synchronized
@@ -59,17 +68,64 @@ class WindowSessionGuard(
         isExempt: Boolean,
         windowDurationMs: Long = DEFAULT_DETECTION_WINDOW_MS,
         windowClassName: String? = null,
-        allowHotResume: Boolean = true
+        windowId: Int? = null,
+        isActivityWindow: Boolean = isLikelyActivityClass(windowClassName),
+        allowHotResume: Boolean = true,
+        allowWechatMiniProgram: Boolean = true
     ): Long? {
         if (packageName.isBlank() || isExempt) {
             activeSession = null
+            resetWechatMiniProgramState()
             return null
         }
 
         val now = clock()
         val current = activeSession
+        val isWechatPkg = (packageName == WECHAT_PACKAGE_NAME)
+        val isMiniProgramWindow = isWechatPkg && allowWechatMiniProgram && isWechatMiniProgramClass(windowClassName)
 
         if (current != null && current.packageName == packageName) {
+            // 微信小程序容器状态跃迁：
+            // 1) 从微信主界面/聊天页进入 AppBrandUI* -> 立即开启新检测窗；
+            // 2) 从小程序 A 跳转到小程序 B（类名或 windowId 变化且超防抖期）-> 立即重开检测窗；
+            // 3) 退出小程序回到微信主界面真实 Activity -> 重置小程序态并令微信主界面保持休眠，确保下次秒开新窗口；
+            // 4) 小程序内的 Dialog/PopupWindow 等非 Activity 弹窗 -> 保持当前会话状态不重置。
+            if (isWechatPkg && allowWechatMiniProgram) {
+                if (isMiniProgramWindow) {
+                    val instanceKey = buildMiniProgramInstanceKey(windowClassName, windowId)
+                    val enteringFromWechatMain = !inWechatMiniProgram
+                    val switchingToAnotherMiniProgram = inWechatMiniProgram &&
+                        instanceKey != lastMiniProgramInstanceKey &&
+                        (now - lastMiniProgramEnteredAtMs) >= miniProgramSwitchDebounceMs
+
+                    if (enteringFromWechatMain || switchingToAnotherMiniProgram) {
+                        inWechatMiniProgram = true
+                        lastMiniProgramInstanceKey = instanceKey
+                        lastMiniProgramEnteredAtMs = now
+                        val effectiveDuration = maxOf(windowDurationMs, miniProgramWindowMs)
+                        return openNewSession(
+                            packageName = packageName,
+                            now = now,
+                            windowDurationMs = effectiveDuration,
+                            isWechatMiniProgram = true
+                        )
+                    }
+                } else if (isActivityWindow && inWechatMiniProgram) {
+                    resetWechatMiniProgramState()
+                    if (current.isWechatMiniProgram) {
+                        activeSession = LaunchSession(
+                            sessionId = nextSessionId++,
+                            packageName = packageName,
+                            startedAtMs = now,
+                            expiresAtMs = now - 1L,
+                            isWechatMiniProgram = false,
+                            lastEventAtMs = now
+                        )
+                        return null
+                    }
+                }
+            }
+
             val idleSinceLastEvent = now - current.lastEventAtMs
             val sinceLastTrigger = if (current.lastTriggerAtMs > 0L) {
                 now - current.lastTriggerAtMs
@@ -86,7 +142,19 @@ class WindowSessionGuard(
                 (now > current.expiresAtMs || current.isFullyLocked())
 
             if (isHotResumeAfterIdle || isExplicitHotSplash) {
-                return openNewSession(packageName, now, windowDurationMs)
+                val keepMiniProgram = isWechatPkg && allowWechatMiniProgram &&
+                    (isMiniProgramWindow || inWechatMiniProgram)
+                val effectiveDuration = if (keepMiniProgram) {
+                    maxOf(windowDurationMs, miniProgramWindowMs)
+                } else {
+                    windowDurationMs
+                }
+                return openNewSession(
+                    packageName = packageName,
+                    now = now,
+                    windowDurationMs = effectiveDuration,
+                    isWechatMiniProgram = keepMiniProgram
+                )
             }
 
             current.lastEventAtMs = now
@@ -97,7 +165,26 @@ class WindowSessionGuard(
             }
         }
 
-        return openNewSession(packageName, now, windowDurationMs)
+        if (isMiniProgramWindow) {
+            inWechatMiniProgram = true
+            lastMiniProgramInstanceKey = buildMiniProgramInstanceKey(windowClassName, windowId)
+            lastMiniProgramEnteredAtMs = now
+            val effectiveDuration = maxOf(windowDurationMs, miniProgramWindowMs)
+            return openNewSession(
+                packageName = packageName,
+                now = now,
+                windowDurationMs = effectiveDuration,
+                isWechatMiniProgram = true
+            )
+        }
+
+        resetWechatMiniProgramState()
+        return openNewSession(
+            packageName = packageName,
+            now = now,
+            windowDurationMs = windowDurationMs,
+            isWechatMiniProgram = false
+        )
     }
 
     /**
@@ -107,6 +194,7 @@ class WindowSessionGuard(
     @Synchronized
     fun onExemptForegroundConfirmed() {
         activeSession = null
+        resetWechatMiniProgramState()
     }
 
     /**
@@ -124,11 +212,18 @@ class WindowSessionGuard(
         val now = clock()
         val current = activeSession
         if (current == null || current.packageName != packageName) {
-            openNewSession(packageName, now, windowDurationMs)
+            resetWechatMiniProgramState()
+            openNewSession(packageName, now, windowDurationMs, isWechatMiniProgram = false)
         } else {
             val idleSinceLastEvent = now - current.lastEventAtMs
             if (allowHotResume && idleSinceLastEvent >= hotResumeIdleThresholdMs) {
-                openNewSession(packageName, now, windowDurationMs)
+                val keepMiniProgram = current.isWechatMiniProgram && inWechatMiniProgram
+                val effectiveDuration = if (keepMiniProgram) {
+                    maxOf(windowDurationMs, miniProgramWindowMs)
+                } else {
+                    windowDurationMs
+                }
+                openNewSession(packageName, now, effectiveDuration, isWechatMiniProgram = keepMiniProgram)
             } else {
                 current.lastEventAtMs = now
             }
@@ -171,7 +266,8 @@ class WindowSessionGuard(
             sessionId = session.sessionId,
             packageName = session.packageName,
             elapsedMs = (now - session.startedAtMs).coerceAtLeast(0L),
-            forceGestureOnly = session.nodeClickAttempted
+            forceGestureOnly = session.nodeClickAttempted,
+            isWechatMiniProgram = session.isWechatMiniProgram
         )
     }
 
@@ -230,18 +326,36 @@ class WindowSessionGuard(
     @Synchronized
     fun reset() {
         activeSession = null
+        resetWechatMiniProgramState()
+    }
+
+    private fun resetWechatMiniProgramState() {
+        inWechatMiniProgram = false
+        lastMiniProgramInstanceKey = null
+        lastMiniProgramEnteredAtMs = 0L
+    }
+
+    private fun buildMiniProgramInstanceKey(windowClassName: String?, windowId: Int?): String {
+        val normalizedClass = windowClassName?.trim()?.lowercase().orEmpty()
+        return if (windowId != null && windowId >= 0) {
+            "$normalizedClass#$windowId"
+        } else {
+            normalizedClass
+        }
     }
 
     private fun openNewSession(
         packageName: String,
         now: Long,
-        windowDurationMs: Long
+        windowDurationMs: Long,
+        isWechatMiniProgram: Boolean
     ): Long {
         val session = LaunchSession(
             sessionId = nextSessionId++,
             packageName = packageName,
             startedAtMs = now,
             expiresAtMs = now + windowDurationMs,
+            isWechatMiniProgram = isWechatMiniProgram,
             lastEventAtMs = now
         )
         activeSession = session
@@ -249,11 +363,16 @@ class WindowSessionGuard(
     }
 
     companion object {
+        const val WECHAT_PACKAGE_NAME = "com.tencent.mm"
         const val DEFAULT_DETECTION_WINDOW_MS = 4500L
+        const val DEFAULT_MINI_PROGRAM_WINDOW_MS = 6500L
+        const val DEFAULT_MINI_PROGRAM_SWITCH_DEBOUNCE_MS = 1200L
         const val DEFAULT_MIN_SCAN_INTERVAL_MS = 100L
         const val DEFAULT_NODE_CLICK_RETRY_COOLDOWN_MS = 650L
         const val DEFAULT_HOT_RESUME_IDLE_THRESHOLD_MS = 10_000L
         const val DEFAULT_SPLASH_REOPEN_COOLDOWN_MS = 3_000L
+
+        private val ACTIVITY_SUFFIX_REGEX = Regex("""(?:activity|ui\d*)$""")
 
         private val SPLASH_CLASS_TOKENS = listOf(
             "splash",
@@ -270,6 +389,43 @@ class WindowSessionGuard(
             if (className.isNullOrBlank()) return false
             val lower = className.lowercase()
             return SPLASH_CLASS_TOKENS.any { lower.contains(it) }
+        }
+
+        fun isWechatMiniProgramClass(className: String?): Boolean {
+            if (className.isNullOrBlank()) return false
+            val lower = className.lowercase()
+            if (lower.contains("dialog") ||
+                lower.contains("popup") ||
+                lower.contains("toast") ||
+                lower.contains("stub")
+            ) {
+                return false
+            }
+            return lower.contains("appbrandui") ||
+                lower.contains("appbrandpluginui") ||
+                lower.contains("appbrandintoolsui")
+        }
+
+        fun isLikelyActivityClass(className: String?): Boolean {
+            if (className.isNullOrBlank()) return false
+            if (isWechatMiniProgramClass(className) || isLikelySplashOrAdClass(className)) {
+                return true
+            }
+            val lower = className.lowercase()
+            if (lower.startsWith("android.widget.") ||
+                lower.startsWith("android.view.") ||
+                lower.startsWith("android.app.dialog") ||
+                lower.startsWith("android.app.alertdialog") ||
+                lower.contains("dialog") ||
+                lower.contains("popup") ||
+                lower.contains("toast") ||
+                lower.contains("layout") ||
+                lower.contains("snackbar")
+            ) {
+                return false
+            }
+            val simpleName = lower.substringAfterLast('.')
+            return ACTIVITY_SUFFIX_REGEX.containsMatchIn(simpleName)
         }
     }
 }
